@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -41,6 +42,7 @@ struct Header {
 
 Header* g_hdr;
 uint8_t* g_base;
+thread_local uint32_t g_cached_tid = 0;
 
 int class_of(size_t n) {
   size_t c = 32;
@@ -84,17 +86,19 @@ bool thread_alive(uint32_t tid) {
   return !(paren && paren[1] == ' ' && (paren[2] == 'Z' || paren[2] == 'X'));
 }
 
-}  // namespace
-
-void Lock::lock() {
-  uint32_t tid = static_cast<uint32_t>(gettid());
+__attribute__((noinline))
+void lock_slow(std::atomic<uint32_t>& s, uint32_t tid) {
+  if (!tid) {
+    tid = static_cast<uint32_t>(gettid());
+    g_cached_tid = tid;
+  }
   bool waited = false, looked = false;
   while (true) {
-    uint32_t v = s_.load(std::memory_order_relaxed);
+    uint32_t v = s.load(std::memory_order_relaxed);
     if ((v & kTid) == 0) {
       // Free: take it. After a wait keep the waiters bit, others may still sleep on it.
       uint32_t nv = tid | (waited || (v & kWaiters) ? kWaiters : 0);
-      if (s_.compare_exchange_weak(v, nv, std::memory_order_acquire)) return;
+      if (s.compare_exchange_weak(v, nv, std::memory_order_acquire)) return;
       continue;
     }
     if (!looked) {
@@ -108,26 +112,42 @@ void Lock::lock() {
       uint64_t t0 = ticks();
       do {
         asm volatile("yield");
-        v = s_.load(std::memory_order_relaxed);
+        v = s.load(std::memory_order_relaxed);
       } while ((v & kTid) != 0 && ticks() - t0 < kLimit);
       continue;
     }
     if (!(v & kWaiters)) {
-      if (!s_.compare_exchange_weak(v, v | kWaiters, std::memory_order_relaxed)) continue;
+      if (!s.compare_exchange_weak(v, v | kWaiters, std::memory_order_relaxed)) continue;
       v |= kWaiters;
     }
     struct timespec ts = {0, kOwnerCheckNs};
-    long r = syscall(SYS_futex, &s_, FUTEX_WAIT, v, &ts, nullptr, 0);
+    long r = syscall(SYS_futex, &s, FUTEX_WAIT, v, &ts, nullptr, 0);
     waited = true;
     if (r < 0 && errno == ETIMEDOUT && !thread_alive(v & kTid)) {
       // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
       // whoever replaces the dead owner's word has the lock.
-      if (s_.compare_exchange_strong(v, tid | kWaiters, std::memory_order_acquire)) {
+      if (s.compare_exchange_strong(v, tid | kWaiters, std::memory_order_acquire)) {
         logf("ikernel: recovered a lock whose owner (thread %u) died", v & kTid);
         return;
       }
     }
   }
+}
+
+}  // namespace
+
+void reset_cached_tid() { g_cached_tid = 0; }
+
+void Lock::lock() {
+  uint32_t tid = g_cached_tid;
+  uint32_t expected = 0;
+  if (__builtin_expect(
+          tid != 0 && s_.compare_exchange_strong(expected, tid, std::memory_order_acquire,
+                                                 std::memory_order_relaxed),
+          1)) {
+    return;
+  }
+  lock_slow(s_, tid);
 }
 
 void Lock::unlock() {
@@ -164,9 +184,12 @@ void init() {
   g_hdr = reinterpret_cast<Header*>(g_base);
   new (g_hdr) Header();
   g_hdr->bump = (sizeof(Header) + 63) & ~63ull;
+  pthread_atfork(nullptr, nullptr, reset_cached_tid);
 }
 
-void* alloc(size_t n) {
+namespace {
+
+Block* alloc_block(size_t n, bool* fresh_out) {
   int c = class_of(n + sizeof(Block));
   Block* b;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
@@ -198,9 +221,22 @@ void* alloc(size_t n) {
       b->size = size;
     }
   }
+  b->next = nullptr;
+  if (fresh_out) *fresh_out = fresh;
+  return b;
+}
+
+}  // namespace
+
+void* alloc_raw(size_t n) {
+  return alloc_block(n, nullptr) + 1;
+}
+
+void* alloc(size_t n) {
+  bool fresh = false;
+  Block* b = alloc_block(n, &fresh);
   // The block is the caller's alone by now: cleared without the arena's lock, which every
   // message of every process takes.
-  b->next = nullptr;
   void* r = b + 1;
   if (!fresh) memset(r, 0, b->size - sizeof(Block));
   return r;

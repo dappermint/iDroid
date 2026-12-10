@@ -42,5 +42,11 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+target_compile_options(ikernel PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3>
+  $<$<COMPILE_LANGUAGE:CXX>:-march=armv8.2-a>
+  $<$<COMPILE_LANGUAGE:CXX>:-flto=thin>
+  $<$<COMPILE_LANGUAGE:ASM>:-march=armv8.2-a>
+)
 target_include_directories(ikernel PRIVATE kernel)
-target_link_options(ikernel PRIVATE -static)
+target_link_options(ikernel PRIVATE -static -O3 -flto=thin)

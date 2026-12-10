@@ -17,7 +17,11 @@ void init();
 
 // Allocation from the arena (zeroed). Thread- and process-safe.
 void* alloc(size_t size);
+// Allocation from the arena without zeroing (for buffers immediately overwritten by memcpy).
+void* alloc_raw(size_t size);
 void free(void* p);
+// Resets the calling thread's cached Linux tid used by Lock::lock() (e.g. after fork).
+void reset_cached_tid();
 // Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 void zero(void* p, size_t len);
 template <typename T>

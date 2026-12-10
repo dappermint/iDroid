@@ -2744,7 +2744,8 @@ int main(int argc, char** argv) {
             "                   textures; every texture with the low bits of its object\n"
             "  --env NAME=VALUE the environment variable, set before the library is loaded\n"
             "  --no-batch       the bundle's creates and destroys one a call, not held and sent together\n"
-            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is the\n"
+            "  --display RELAY  the panel's pictures go to the app as the GPU's buffers; RELAY is\n"
+            "                   \"direct\" (or \"@name\") for a same-UID abstract socket, or the\n"
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }

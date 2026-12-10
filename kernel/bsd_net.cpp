@@ -36,6 +36,7 @@
 #include <new>
 
 #include "darwin.h"
+#include "hostlink.h"
 #include "lock.h"
 #include "log.h"
 #include "memobj.h"
@@ -317,27 +318,14 @@ struct NecpFd {
   NecpClient clients[kMaxNecpClients];
 };
 
-NecpFd g_necp[kMaxNecpFds];
+// Lazy-allocated on first necp_open() so processes that never open NECP pay 0 bytes
+// (avoids 1.14 MiB of static .bss per forked process).
+NecpFd* g_necp = nullptr;
 std::atomic<uint64_t> g_uuid_counter{0};
 std::atomic<uint32_t> g_necp_policy_id{0};
 
-// Cached host network state (from NetLink's .netlink-state or Linux getifaddrs).
-struct HostNet {
-  int64_t updated_sec;
-  uint16_t dns_port;       // NetLink local DNS port (0 if NetLink not running)
-  bool ipv6_dns;           // NetLink listening on [::1]:dns_port
-  uint32_t ipv4;           // network byte order
-  uint32_t mask;           // network byte order
-  uint32_t bcast;          // network byte order
-  uint32_t gw;             // network byte order
-  uint32_t mtu;
-  bool has_ipv6;
-  uint8_t ipv6[16];
-  uint8_t mac[6];
-  uint32_t host_lo_idx;
-  uint32_t host_en0_idx;
-  char host_iface[32];
-};
+// Cached host network state (shared across processes via hostlink::NetState, with local fallback).
+using HostNet = hostlink::NetState;
 
 HostNet g_host_net;
 Lock g_lock;
@@ -400,7 +388,7 @@ bool read_netlink_state(HostNet* out) {
       int p = atoi(val);
       if (p > 0 && p <= 65535) out->dns_port = static_cast<uint16_t>(p);
     } else if (!strcmp(key, "ipv6_dns")) {
-      out->ipv6_dns = atoi(val) != 0;
+      out->ipv6_dns = atoi(val) != 0 ? 1 : 0;
     } else if (!strcmp(key, "iface")) {
       snprintf(out->host_iface, sizeof out->host_iface, "%s", val);
     } else if (!strcmp(key, "ipv4")) {
@@ -416,7 +404,7 @@ bool read_netlink_state(HostNet* out) {
       struct in6_addr a6{};
       if (inet_pton(AF_INET6, val, &a6) == 1) {
         memcpy(out->ipv6, &a6, 16);
-        out->has_ipv6 = true;
+        out->has_ipv6 = 1;
       }
     }
   }
@@ -470,7 +458,7 @@ bool scan_host_ifaddrs(HostNet* out) {
         const auto* s6 = reinterpret_cast<const struct sockaddr_in6*>(ifa->ifa_addr);
         if ((s6->sin6_addr.s6_addr[0] & 0xe0) == 0x20) {  // global unicast 2000::/3
           memcpy(out->ipv6, &s6->sin6_addr, 16);
-          out->has_ipv6 = true;
+          out->has_ipv6 = 1;
         }
       }
     }
@@ -479,13 +467,7 @@ bool scan_host_ifaddrs(HostNet* out) {
   return found;
 }
 
-HostNet get_host_net() {
-  int64_t now = mono_sec();
-  {
-    Hold h(g_lock);
-    if (g_host_net.updated_sec != 0 && now - g_host_net.updated_sec < 2) return g_host_net;
-  }
-
+void refresh_host_net(int64_t now, HostNet* out) {
   HostNet fresh{};
   fresh.updated_sec = now ? now : 1;
   fresh.mtu = 1500;
@@ -510,7 +492,24 @@ HostNet get_host_net() {
   }
 
   if (fresh.host_iface[0]) fresh.host_en0_idx = if_nametoindex(fresh.host_iface);
+  *out = fresh;
+}
 
+HostNet get_host_net() {
+  int64_t now = mono_sec();
+  HostNet shared{};
+  if (hostlink::net_state_get_or_refresh(now, 2, refresh_host_net, &shared)) return shared;
+
+  // Fallback to per-process cache only if shared hardware mapping is unavailable.
+  {
+    Hold h(g_lock);
+    if (g_host_net.updated_sec != 0 && now >= g_host_net.updated_sec &&
+        now - g_host_net.updated_sec < 2)
+      return g_host_net;
+  }
+
+  HostNet fresh{};
+  refresh_host_net(now, &fresh);
   Hold h(g_lock);
   g_host_net = fresh;
   return g_host_net;
@@ -2389,6 +2388,13 @@ Sys necp_open(const uint64_t* a) {
   if (fd < 0) return Sys::fail(d::err(errno));
 
   Hold h(g_lock);
+  if (!g_necp) {
+    g_necp = static_cast<NecpFd*>(calloc(kMaxNecpFds, sizeof(NecpFd)));
+    if (!g_necp) {
+      close(fd);
+      return Sys::fail(d::ENOMEM_);
+    }
+  }
   int slot = -1;
   for (int i = 0; i < kMaxNecpFds; ++i) {
     if (!g_necp[i].used) {
@@ -2423,7 +2429,8 @@ Sys necp_client_action(const uint64_t* a) {
   int slot = -1;
   {
     Hold h(g_lock);
-    if (fd >= 0 && fd < kMaxTrackedFds && g_fds[fd].kind == SockKind::kNecp && g_fds[fd].necp_slot_p1 > 0)
+    if (g_necp && fd >= 0 && fd < kMaxTrackedFds && g_fds[fd].kind == SockKind::kNecp &&
+        g_fds[fd].necp_slot_p1 > 0)
       slot = static_cast<int>(g_fds[fd].necp_slot_p1) - 1;
   }
   if (slot < 0 || slot >= kMaxNecpFds) return Sys::fail(d::EBADF_);
@@ -2677,7 +2684,7 @@ void on_close(int fd) {
   if (fd < 0 || fd >= kMaxTrackedFds) return;
   Hold h(g_lock);
   FdMeta& m = g_fds[fd];
-  if (m.kind == SockKind::kNecp && m.necp_slot_p1 > 0 && m.necp_slot_p1 <= kMaxNecpFds) {
+  if (g_necp && m.kind == SockKind::kNecp && m.necp_slot_p1 > 0 && m.necp_slot_p1 <= kMaxNecpFds) {
     NecpFd& nf = g_necp[m.necp_slot_p1 - 1];
     if (nf.used && --nf.refs <= 0) {
       nf.used = false;
@@ -2695,7 +2702,7 @@ void on_dup(int oldfd, int newfd) {
   if (oldfd < 0 || oldfd >= kMaxTrackedFds) return;
   Hold h(g_lock);
   g_fds[newfd] = g_fds[oldfd];
-  if (g_fds[newfd].kind == SockKind::kNecp && g_fds[newfd].necp_slot_p1 > 0 &&
+  if (g_necp && g_fds[newfd].kind == SockKind::kNecp && g_fds[newfd].necp_slot_p1 > 0 &&
       g_fds[newfd].necp_slot_p1 <= kMaxNecpFds) {
     g_necp[g_fds[newfd].necp_slot_p1 - 1].refs++;
   }

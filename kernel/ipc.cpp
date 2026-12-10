@@ -52,6 +52,7 @@ struct Desc {
 };
 
 struct Msg {
+  static constexpr uint32_t kInlineBody = 256;
   Msg* next;
   uint32_t bits;
   uint32_t id;
@@ -64,7 +65,14 @@ struct Msg {
   uint32_t body_len;
   int32_t sender_pid;
   uint32_t sender_uid, sender_gid;  // effective, at send time
+  uint8_t inline_body[kInlineBody];
 };
+
+Msg* alloc_msg() {
+  auto* m = static_cast<Msg*>(shm::alloc_raw(sizeof(Msg)));
+  memset(m, 0, offsetof(Msg, inline_body));
+  return m;
+}
 
 struct Port {
   // Preserved atomically across LIFO port reuse: a thread waking from shm::wait(&seq)
@@ -440,11 +448,11 @@ void enqueue(uint32_t port_id, Msg* m);
 // A notification from the kernel: header + NDR + one u32 (mscount / name).
 void notify(uint32_t notify_port, uint32_t msgid, uint32_t value) {
   if (!notify_port || notify_port == kDead || !g->ports[notify_port].used) return;
-  Msg* m = shm::make<Msg>();
+  Msg* m = alloc_msg();
   m->id = msgid;
   m->dest_right = R_SEND_ONCE;
   m->body_len = 12;
-  m->body = static_cast<uint8_t*>(shm::alloc(12));
+  m->body = m->inline_body;
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(m->body, kNdr, 8);
   memcpy(m->body + 8, &value, 4);
@@ -484,7 +492,7 @@ void drop_send(uint32_t id) {
 // header), which ends a sync wait for a reply that will never come.
 void notify_send_once(uint32_t id) {
   if (!id || id == kDead || !g->ports[id].used || !g->ports[id].alive) return;
-  Msg* m = shm::make<Msg>();
+  Msg* m = alloc_msg();
   m->id = 71;
   m->dest_right = R_SEND_ONCE;
   m->body_len = 0;
@@ -499,22 +507,44 @@ void release_right(uint32_t id, uint8_t right) {
   else if (right == R_SEND_ONCE) notify_send_once(id);
 }
 
-void destroy_msg(Msg* m) {
+// Frees message arena buffers once all carried port rights have been transferred or released
+// (safe to call outside g->lock so shm::free / madvise(MADV_REMOVE) never stall global IPC).
+void free_msg_storage(Msg* m) {
   if (!m) return;
-  release_right(m->reply_port, m->reply_right);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
-    if (d.type == 0 || d.type == 4) release_right(d.port, d.right);
-    shm::free(d.data);
+    if (d.data) shm::free(d.data);
     if (d.ports) {
-      for (uint32_t k = 0; k < d.count; ++k) release_right(d.ports[k], d.rights[k]);
       shm::free(d.ports);
       shm::free(d.rights);
     }
   }
-  shm::free(m->descs);
-  shm::free(m->body);
+  if (m->descs) shm::free(m->descs);
+  if (m->body && m->body != m->inline_body) shm::free(m->body);
   shm::free(m);
+}
+
+// Releases port rights held by m (reply port + descriptors [0, done_descs)) under g->lock.
+void release_msg_rights(Msg* m, uint32_t done_descs) {
+  release_right(m->reply_port, m->reply_right);
+  m->reply_port = 0;
+  m->reply_right = R_NONE;
+  for (uint32_t i = 0; i < done_descs; ++i) {
+    Desc& d = m->descs[i];
+    if (d.type == 0 || d.type == 4) {
+      release_right(d.port, d.right);
+      d.port = 0;
+      d.right = R_NONE;
+    } else if (d.type == 2 && d.ports) {
+      for (uint32_t k = 0; k < d.count; ++k) release_right(d.ports[k], d.rights[k]);
+    }
+  }
+}
+
+void destroy_msg(Msg* m) {
+  if (!m) return;
+  release_msg_rights(m, m->ndesc);
+  free_msg_storage(m);
 }
 
 void enqueue(uint32_t id, Msg* m) {
@@ -606,7 +636,7 @@ void kill_port(uint32_t id, bool wake_self) {
       leave_sets(id);
       p.recv_task = -1;
       p.hook_task = -1;
-      Msg* m = shm::make<Msg>();
+      Msg* m = alloc_msg();
       m->id = 69;
       m->bits = 0x80000000u;
       m->dest_right = R_SEND_ONCE;
@@ -803,6 +833,10 @@ struct DeallocList {
     if (n < kInline) items[n++] = {addr, size};
     else extra.push_back({addr, size});
   }
+  void clear() {
+    n = 0;
+    extra.clear();
+  }
   void run() {
     for (int i = 0; i < n; ++i) vm::deallocate(items[i].addr, items[i].size);
     for (const auto& r : extra) vm::deallocate(r.addr, r.size);
@@ -811,9 +845,138 @@ struct DeallocList {
   }
 };
 
+// Phase 1 of send (outside g->lock): allocate Msg and copy inline body / OOL payloads from
+// caller memory without holding global g->lock. Port descriptors stash raw guest names and
+// dispositions until copyin_staged_rights_locked() resolves them under g->lock.
+// Returns nullptr on malformed layout so caller falls back to locked copyin_msg().
+Msg* stage_msg_payload(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t id,
+                       DeallocList* deallocs) {
+  if (!buf || size < 24) return nullptr;
+  Msg* m = alloc_msg();
+  m->bits = bits & 0x80000000u;
+  m->id = id;
+  m->sender_uid = proc::cred().euid;
+  m->sender_gid = proc::cred().egid;
+  const uint8_t* p = buf + 24;
+  const uint8_t* end = buf + size;
+  auto abort_stage = [&](uint32_t done_descs) -> Msg* {
+    m->ndesc = done_descs;
+    free_msg_storage(m);
+    if (deallocs) deallocs->clear();
+    return nullptr;
+  };
+  if (bits & 0x80000000u) {
+    if (static_cast<size_t>(end - p) < 4) return abort_stage(0);
+    uint32_t count;
+    memcpy(&count, p, 4);
+    p += 4;
+    if (count > 1024) return abort_stage(0);
+    m->descs = shm::make<Desc>(count ? count : 1);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (static_cast<size_t>(end - p) < 12) return abort_stage(i);
+      Desc& d = m->descs[i];
+      d.type = p[11];
+      if (d.type == 0) {
+        memcpy(&d.port, p, 4);
+        d.right = p[10];
+        p += 12;
+      } else if (d.type == 4) {
+        if (static_cast<size_t>(end - p) < 16) return abort_stage(i);
+        memcpy(&d.guard_ctx, p, 8);
+        memcpy(&d.guard_flags, p + 8, 2);
+        d.right = p[10];
+        memcpy(&d.port, p + 12, 4);
+        p += 16;
+      } else if (d.type == 1 || d.type == 3) {
+        if (static_cast<size_t>(end - p) < 16) return abort_stage(i);
+        uint64_t addr;
+        uint32_t sz;
+        memcpy(&addr, p, 8);
+        memcpy(&sz, p + 12, 4);
+        d.dealloc = p[8];
+        d.copy = p[9];
+        d.size = sz;
+        if (sz) {
+          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
+          memcpy(d.data, reinterpret_cast<const void*>(addr), sz);
+          if (d.dealloc && deallocs) deallocs->add(addr, sz);
+        }
+        p += 16;
+      } else if (d.type == 2) {
+        if (static_cast<size_t>(end - p) < 16) return abort_stage(i);
+        uint64_t addr;
+        uint32_t cnt;
+        memcpy(&addr, p, 8);
+        memcpy(&cnt, p + 12, 4);
+        d.dealloc = p[8];
+        d.right = p[10];
+        d.count = cnt;
+        d.ports = static_cast<uint32_t*>(shm::alloc_raw(sizeof(uint32_t) * (cnt ? cnt : 1)));
+        d.rights = static_cast<uint8_t*>(shm::alloc_raw(sizeof(uint8_t) * (cnt ? cnt : 1)));
+        if (cnt) {
+          memcpy(d.ports, reinterpret_cast<const void*>(addr), cnt * sizeof(uint32_t));
+          if (d.dealloc && deallocs) deallocs->add(addr, cnt * 4ull);
+        }
+        p += 16;
+      } else {
+        return abort_stage(i);
+      }
+      m->ndesc = i + 1;
+    }
+  }
+  if (p > end) return abort_stage(m->ndesc);
+  m->body_len = static_cast<uint32_t>(end - p);
+  if (m->body_len) {
+    m->body = m->body_len <= Msg::kInlineBody
+                  ? m->inline_body
+                  : static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
+    memcpy(m->body, p, m->body_len);
+  }
+  return m;
+}
+
+// Phase 2 of send (under g->lock): resolve reply port and descriptor port rights in place.
+// On failure, releases every right acquired so far; caller frees storage outside g->lock.
+uint64_t copyin_staged_rights_locked(Msg* m, uint32_t bits, uint32_t local) {
+  m->sender_pid = g->tasks[g_task].pid;
+  uint32_t local_disp = (bits >> 8) & 0x1F;
+  if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
+    return MACH_SEND_INVALID_RIGHT;
+  }
+  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
+  if (m->bits & 0x80000000u) {
+    for (uint32_t i = 0; i < m->ndesc; ++i) {
+      Desc& d = m->descs[i];
+      if (d.type == 0) {
+        uint32_t name = d.port;
+        uint8_t disp = d.right;
+        if (!copyin(name, disp, &d.port, &d.right)) {
+          release_msg_rights(m, i);
+          return MACH_SEND_INVALID_RIGHT;
+        }
+        if (d.right == R_NONE) d.right = result_type(disp);
+      } else if (d.type == 4) {
+        uint32_t name = d.port;
+        uint8_t disp = d.right;
+        copyin(name, disp, &d.port, &d.right);
+        if (d.right == R_NONE) d.right = result_type(disp);
+      } else if (d.type == 2) {
+        uint8_t disp = d.right;
+        d.right = R_NONE;
+        for (uint32_t k = 0; k < d.count; ++k) {
+          uint32_t name = d.ports[k];
+          copyin(name, disp, &d.ports[k], &d.rights[k]);
+          if (d.rights[k] == R_NONE) d.rights[k] = result_type(disp);
+        }
+      }
+    }
+  }
+  return MACH_MSG_SUCCESS;
+}
+
 uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t local, uint32_t id,
                     Msg** out, DeallocList* deallocs = nullptr) {
-  Msg* m = shm::make<Msg>();
+  Msg* m = alloc_msg();
   m->bits = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
@@ -866,7 +1029,7 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = p[9];
         d.size = sz;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc(sz));
+          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
           memcpy(d.data, reinterpret_cast<void*>(addr), sz);
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
@@ -881,8 +1044,8 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         memcpy(&cnt, p + 12, 4);
         d.dealloc = p[8];
         d.count = cnt;
-        d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
-        d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
+        d.ports = static_cast<uint32_t*>(shm::alloc_raw(sizeof(uint32_t) * (cnt ? cnt : 1)));
+        d.rights = static_cast<uint8_t*>(shm::alloc_raw(sizeof(uint8_t) * (cnt ? cnt : 1)));
         const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
         for (uint32_t k = 0; k < cnt; ++k) {
           copyin(nm[k], p[10], &d.ports[k], &d.rights[k]);
@@ -907,28 +1070,13 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   }
   m->body_len = static_cast<uint32_t>(end - p);
   if (m->body_len) {
-    m->body = static_cast<uint8_t*>(shm::alloc(m->body_len));
+    m->body = m->body_len <= Msg::kInlineBody
+                  ? m->inline_body
+                  : static_cast<uint8_t*>(shm::alloc_raw(m->body_len));
     memcpy(m->body, p, m->body_len);
   }
   *out = m;
   return MACH_MSG_SUCCESS;
-}
-
-// Frees message arena buffers once all carried port rights have been transferred out
-// (runs outside g->lock so shm::free / madvise(MADV_REMOVE) never stall global IPC).
-void free_msg_storage(Msg* m) {
-  if (!m) return;
-  for (uint32_t i = 0; i < m->ndesc; ++i) {
-    Desc& d = m->descs[i];
-    if (d.data) shm::free(d.data);
-    if (d.ports) {
-      shm::free(d.ports);
-      shm::free(d.rights);
-    }
-  }
-  if (m->descs) shm::free(m->descs);
-  if (m->body) shm::free(m->body);
-  shm::free(m);
 }
 
 struct CopyoutMeta {
@@ -1164,9 +1312,10 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (!p.armed) return true;
   if (p.deadline <= now) {
     p.armed = false;
-    Msg* m = shm::make<Msg>();
+    Msg* m = alloc_msg();
     m->body_len = 24;  // mk_timer_expire_msg_t: header + 3 x uint64
-    m->body = static_cast<uint8_t*>(shm::alloc(24));
+    m->body = m->inline_body;
+    memset(m->body, 0, 24);
     m->dest_right = R_SEND;
     enqueue(id, m);
   } else if (p.deadline < *next) {
@@ -1358,6 +1507,7 @@ int task_create_for_spawn(int32_t pid, int parent) {
 
 void become_task(int t) {
   // In a new process (after fork): this process is task t; helper threads restart.
+  shm::reset_cached_tid();
   g_task = t;
   g_wakes = nullptr;
   g_timer_started = false;
@@ -1884,22 +2034,47 @@ bool port_is_receive(uint32_t name) {
 }
 
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size) {
-  IpcHold h;
-  uint32_t bits, id;
-  memcpy(&bits, msg, 4);
-  memcpy(&id, msg + 20, 4);
-  uint32_t dest_id;
-  uint8_t right;
-  if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead)
-    return MACH_SEND_INVALID_DEST;
-  Msg* m;
-  uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
-  if (r) return r;
-  m->sender_pid = 0;
-  m->sender_uid = m->sender_gid = 0;
-  m->dest_right = right;
-  enqueue(dest_id, m);
-  return MACH_MSG_SUCCESS;
+  uint32_t bits = 0, id = 0;
+  if (msg && size >= 24) {
+    memcpy(&bits, msg, 4);
+    memcpy(&id, msg + 20, 4);
+  }
+  uint32_t clean_bits = bits & ~0x1F1Fu;
+  DeallocList deallocs;
+  Msg* staged = stage_msg_payload(msg, size, clean_bits, id, &deallocs);
+  Msg* unused = nullptr;
+  uint64_t err = MACH_MSG_SUCCESS;
+  {
+    IpcHold h;
+    uint32_t dest_id;
+    uint8_t right;
+    if (!copyin(dest_name, dest_disposition, &dest_id, &right) || !dest_id || dest_id == kDead) {
+      unused = staged;
+      err = MACH_SEND_INVALID_DEST;
+    } else if (staged) {
+      err = copyin_staged_rights_locked(staged, clean_bits, 0);
+      if (!err) {
+        staged->sender_pid = 0;
+        staged->sender_uid = staged->sender_gid = 0;
+        staged->dest_right = right;
+        enqueue(dest_id, staged);
+      } else {
+        unused = staged;
+      }
+    } else {
+      Msg* m = nullptr;
+      err = copyin_msg(msg, size, clean_bits, 0, id, &m, &deallocs);
+      if (!err) {
+        m->sender_pid = 0;
+        m->sender_uid = m->sender_gid = 0;
+        m->dest_right = right;
+        enqueue(dest_id, m);
+      }
+    }
+  }
+  if (unused) free_msg_storage(unused);
+  if (!err) deallocs.run();
+  return err;
 }
 
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
@@ -1910,12 +2085,33 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
     DeallocList deallocs;
+    // Unlocked hint: pre-stage Msg + body/OOL copies outside g->lock when destination looks
+    // like a normal IPC port (never used for correctness; re-verified under g->lock).
+    bool try_stage = false;
+    if (buf && a.send_size >= 24 && a.remote && a.remote != kDead && (a.remote & 0xFF) == 3) {
+      uint32_t idx = index_of(a.remote);
+      if (idx < kMaxNames) {
+        const Entry& he = names(g_task)[idx];
+        if (__atomic_load_n(&he.used, __ATOMIC_RELAXED) &&
+            !__atomic_load_n(&he.dead_urefs, __ATOMIC_RELAXED)) {
+          uint32_t hp = __atomic_load_n(&he.port, __ATOMIC_RELAXED);
+          if (hp > 0 && hp < kMaxPorts &&
+              __atomic_load_n(reinterpret_cast<const uint8_t*>(&g->ports[hp].kind), __ATOMIC_RELAXED) !=
+                  static_cast<uint8_t>(Kind::kKobj)) {
+            try_stage = true;
+          }
+        }
+      }
+    }
+    Msg* staged = try_stage ? stage_msg_payload(buf, a.send_size, a.bits, a.id, &deallocs) : nullptr;
+    Msg* unused = nullptr;
     {
       IpcHold h;
       Entry* re = entry(a.remote);
       if (re && !re->dead_urefs && re->port != kDead && g->ports[re->port].kind == Kind::kKobj) {
         kind = g->ports[re->port].kobj;
         kdata = g->ports[re->port].kobj_data;
+        unused = staged;
       } else {
         uint32_t dest_id;
         uint8_t right;
@@ -1926,6 +2122,15 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                !de ? "no such name" : de->dead_urefs ? "dead name" : "no send right",
                de ? de->was_port : 0);
           send_err = MACH_SEND_INVALID_DEST;
+          unused = staged;
+        } else if (staged) {
+          send_err = copyin_staged_rights_locked(staged, a.bits, a.local);
+          if (!send_err) {
+            staged->dest_right = right == R_RECEIVE ? R_SEND : right;
+            enqueue(dest_id, staged);
+          } else {
+            unused = staged;
+          }
         } else {
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
@@ -1936,7 +2141,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         }
       }
     }
-    deallocs.run();
+    if (unused) free_msg_storage(unused);
+    if (!send_err && kind == mig::Kobj::kNone) deallocs.run();
     if (send_err) return send_err;
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
@@ -1948,6 +2154,50 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       ILOG(kTrap, "  kobject %d id %u -> reply %u", static_cast<int>(kind), a.id, rsize);
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if (a.local && rsize) {
+        // Direct synchronous kobject/MIG RPC fast path: when receiving immediately on the same
+        // empty receive port with MAKE_SEND_ONCE and a simple reply that fits with its trailer,
+        // deliver directly into the caller's buffer without shm alloc/enqueue/dequeue/free.
+        uint32_t reply_bits = 0, reply_id = 0;
+        if (rsize >= 24 && rsize <= sizeof(reply)) {
+          memcpy(&reply_bits, reply, 4);
+          memcpy(&reply_id, reply + 20, 4);
+        }
+        uint32_t tsize = trailer_size(a.options);
+        if ((a.options & 2) && a.local == a.rcv_name && local_disp == 21 /*MACH_MSG_TYPE_MAKE_SEND_ONCE*/ &&
+            rsize >= 24 && rsize <= sizeof(reply) && (reply_bits & 0x80000000u) == 0 &&
+            rsize <= a.rcv_size && tsize <= a.rcv_size - rsize && !log_on(Log::kTrap)) {
+          uint32_t local_name = 0, seqno = 0;
+          uint64_t context = 0;
+          bool direct_ok = false;
+          {
+            IpcHold h;
+            Entry* le = entry(a.local);
+            if (le && !le->dead_urefs && !le->pset && le->recv && le->port != kDead) {
+              Port& p = g->ports[le->port];
+              if (p.alive && p.head == nullptr && p.hook_task < 0 && p.nsets == 0 &&
+                  p.waiters.load(std::memory_order_relaxed) == 0) {
+                uint32_t idx = rev(g_task)[le->port];
+                local_name = idx ? name_of(idx) : 0;
+                seqno = p.seqno++;
+                context = p.context;
+                direct_ok = true;
+              }
+            }
+          }
+          if (direct_ok) {
+            uint32_t hdr[6] = {static_cast<uint32_t>(R_SEND_ONCE) << 8, rsize, 0, local_name, 0, reply_id};
+            memcpy(buf, hdr, 24);
+            if (rsize > 24) memcpy(buf + 24, reply + 24, rsize - 24);
+            uint8_t tr[68] = {};
+            memcpy(tr + 4, &tsize, 4);
+            memcpy(tr + 8, &seqno, 4);
+            int32_t audit[8] = {-1, 0, 0, 0, 0, 0, 0, 1};
+            memcpy(tr + 20, audit, 32);
+            memcpy(tr + 52, &context, 8);
+            memcpy(buf + rsize, tr, tsize);
+            return MACH_MSG_SUCCESS;
+          }
+        }
         uint64_t r = kernel_send(a.local, local_disp, reply, rsize);
         if (r) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);

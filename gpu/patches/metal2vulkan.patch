@@ -142,10 +142,22 @@ index e0a0346a6d4cc1991575a0bfa5be89266ee87583..44cc794569c2e973104e3e327c660b52
              held.wrote(match into_image {
                  true => texture.shared_range(held.atom),
 diff --git i/crates/metal2vulkan-runtime/src/buffer.rs w/crates/metal2vulkan-runtime/src/buffer.rs
-index 760084ebf3718c0aae7957a5d8c1d671f2cc3707..3ffe557bb8e0caca1d283897542f722411e6028b 100644
+index 760084ebf3718c0aae7957a5d8c1d671f2cc3707..b0fb3950c2589bfbb7b371b13f03b69738dcd125 100644
 --- i/crates/metal2vulkan-runtime/src/buffer.rs
 +++ w/crates/metal2vulkan-runtime/src/buffer.rs
-@@ -693,6 +693,19 @@ pub(crate) trait BufferObject {
+@@ -133,6 +133,11 @@ impl BufferInner {
+         self.place.as_ref()
+     }
+ 
++    /// Its byte offset within its backing block (`self.block`).
++    pub(crate) fn block_offset(&self) -> u64 {
++        self.offset
++    }
++
+     /// A capture's take of `ranges` of the buffer ([`crate::capture::Changes::take`]), holding its
+     /// blocks from here; none where it has no device copy.
+     pub(crate) fn modified(self: &Arc<Self>, ranges: Vec<(u64, u64)>) -> Option<Modified> {
+@@ -693,6 +698,19 @@ pub(crate) trait BufferObject {
          inner.copy.is_none() && inner.block.memory.class == MemoryClass::Shared
      }
  
@@ -221,9 +233,29 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..22d59d253a74399a11a6c8418bdfdfcb
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
 diff --git i/crates/metal2vulkan-runtime/src/coherence.rs w/crates/metal2vulkan-runtime/src/coherence.rs
-index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..2664997d9e71519c3c4bd85f563cdadf7a1210cd 100644
+index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad15388181b6f5 100644
 --- i/crates/metal2vulkan-runtime/src/coherence.rs
 +++ w/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -34,8 +34,8 @@
+ //! writes, a `use_resource` with a write, a render pass's attachment, a visibility result buffer,
+ //! a synchronize's target); each heap's block it uses; and each texture over a Shared buffer in an
+ //! image of its own, whose bytes the runtime's copies write back. A texture over a Shared buffer
+-//! counts as the whole buffer it lies over (`TextureObject::shared_range`), not only its own bytes
+-//! in it. A range a command reaches only through an address, with no binding or declaration naming
++//! or in a Shared heap counts as its own byte slice (`TextureObject::shared_range`), widened to
++//! whole atoms, rather than the entire parent buffer or heap. A range a command reaches only through an address, with no binding or declaration naming
+ //! it, is neither flushed nor invalidated.
+ //!
+ //! Ranges are of the pool's Shared allocations and the runtime's own, which it maps whole,
+@@ -108,7 +108,7 @@ impl Range {
+         )
+     }
+ 
+-    fn bytes(self) -> u64 {
++    pub(crate) fn bytes(self) -> u64 {
+         self.end - self.start
+     }
+ 
 @@ -202,21 +202,29 @@ impl Ranges {
          use crate::buffer::BufferObject;
          use crate::texture::TextureObject;
@@ -262,7 +294,7 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..2664997d9e71519c3c4bd85f563cdadf
          }
          merge(&mut reached);
 diff --git i/crates/metal2vulkan-runtime/src/command.rs w/crates/metal2vulkan-runtime/src/command.rs
-index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c6c1b960b 100644
+index 2264105428cc67bdf82334234e35f8d3346d1af3..53aff5c3d9cfcd7fa81fdc801bfba57b5da11009 100644
 --- i/crates/metal2vulkan-runtime/src/command.rs
 +++ w/crates/metal2vulkan-runtime/src/command.rs
 @@ -294,6 +294,12 @@ pub(crate) struct Building {
@@ -278,7 +310,22 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c
  }
  
  /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
-@@ -555,6 +561,9 @@ impl CommandBuffer {
+@@ -454,6 +460,14 @@ pub(crate) struct Segment {
+     /// where it has any: staged, a command buffer of moves leads it where the checks find one
+     /// owed.
+     pub(crate) aliased: Option<Box<Aliased>>,
++    /// Single-subresource placed images whose first use in this command buffer (with no earlier
++    /// waits, signals, unbound reads, or touches of the image) is a full-extent render pass
++    /// overwriting every aspect on load (`CLEAR` or `DONT_CARE`). Their initial `Zeroing` may be
++    /// elided when this segment leads the submission (`crate::submit`).
++    pub(crate) full_overwrites: Vec<vk::Image>,
++    /// Whether this segment executes a shader or test command that may read unbound resources
++    /// (blocking later command buffers in the same submission from eliding initial zero-clears).
++    pub(crate) unbound_reads: bool,
+ }
+ 
+ pub(crate) struct Handlers {
+@@ -555,6 +569,9 @@ impl CommandBuffer {
                          tally: Tally::default(),
                          presents: Vec::new(),
                          marks: None,
@@ -288,7 +335,7 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c
                      }),
                      ended: None,
                      times: Times::default(),
-@@ -985,6 +994,40 @@ impl CommandBuffer {
+@@ -985,6 +1002,40 @@ impl CommandBuffer {
          self.inner.tag.load(Relaxed)
      }
  
@@ -329,15 +376,22 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c
      /// Its open encoder set the pipeline state tagged `tag`, a render one where `render`
      /// (`crate::fault::Binds`).
      pub(crate) fn bound(&self, tag: u64, render: bool) {
-@@ -1088,6 +1131,7 @@ impl CommandBuffer {
+@@ -1083,11 +1134,14 @@ impl CommandBuffer {
+     ) -> Result<(), Error> {
+         self.building(|building| {
+             let command = building.command(Reach::Commands)?;
++            // What a test records may read or write anything; block zero-clear elision past it.
++            building.last().unbound_reads = true;
+             // What a test records may write anything the host reads.
+             building.wrote_host();
              f(&building.device.core().device, command);
              for buffer in buffers {
                  building.keep(buffer);
-+                building.wrote_tracked_buffer(buffer);
++                building.wrote_tracked_buffer(*buffer);
                  if let Some(held) = building.coherence() {
                      held.wrote(buffer.shared_range(held.atom));
                  }
-@@ -1485,6 +1529,34 @@ impl Building {
+@@ -1485,6 +1539,68 @@ impl Building {
          self.gpu.coherence.as_deref_mut()
      }
  
@@ -346,6 +400,40 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c
 +    pub(crate) fn note_unbound(&mut self, reads: bool, writes: bool) {
 +        self.unbound_reads |= reads;
 +        self.unbound_writes |= writes;
++        if reads {
++            self.last().unbound_reads = true;
++        }
++    }
++
++    /// Whether `image` has not been touched, waited before, signalled before, or preceded by any
++    /// unbound read in this command buffer so far, making a full-extent overwriting render pass
++    /// eligible to elide its initial zero-clear when this segment leads a submission.
++    pub(crate) fn can_elide_zero(&self, image: vk::Image) -> bool {
++        if self.unbound_reads || self.gpu.segments.len() != 1 {
++            return false;
++        }
++        let segment = &self.gpu.segments[0];
++        if segment.unbound_reads || !segment.waits.is_empty() || !segment.signals.is_empty() {
++            return false;
++        }
++        !self
++            .gpu
++            .kept
++            .textures
++            .iter()
++            .any(|texture| texture.vk_image() == Some(image))
++    }
++
++    /// Records that this command buffer's first segment begins by fully overwriting `image` on
++    /// load, allowing its pending initial zero-clear to be elided at submission time.
++    pub(crate) fn note_full_overwrite(&mut self, image: vk::Image) {
++        if self.gpu.segments.len() != 1 {
++            return;
++        }
++        let overwrites = &mut self.gpu.segments[0].full_overwrites;
++        if !overwrites.contains(&image) {
++            overwrites.push(image);
++        }
 +    }
 +
 +    /// Records that a command may write the host-tracked block `id`.
@@ -959,10 +1047,96 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git i/crates/metal2vulkan-runtime/src/memory.rs w/crates/metal2vulkan-runtime/src/memory.rs
-index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f7126bd95 100644
+index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae05fa424e4 100644
 --- i/crates/metal2vulkan-runtime/src/memory.rs
 +++ w/crates/metal2vulkan-runtime/src/memory.rs
-@@ -561,10 +561,14 @@ pub(crate) struct Block {
+@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+ use std::time::{Duration, Instant};
+ 
+-/// The length of each allocation the block-maker thread makes, and of an allocation a take makes
+-/// where no free range fits it, unless the take is longer: 16 MiB of either class, the unit.
++/// The length of each Shared allocation the block-maker thread makes ahead of need, and of a
++/// Shared allocation a take makes where no free range fits it, unless the take is longer: 16 MiB.
+ ///
+ /// A driver may hold the device's other calls (pipeline creation, submissions, other allocations)
+ /// for the whole of an allocation's `vkAllocateMemory` and `vkFreeMemory`, and the hold grows with
+@@ -39,7 +39,35 @@ use std::time::{Duration, Instant};
+ /// 4.1 ms at the median and up to 19 ms, and 256 MiB for 93 ms at the median and up to 242 ms. So
+ /// allocations are short, and a take longer than one pays its own length
+ /// once: the allocation it makes, a long allocation, serves later takes of that length.
+-const ALLOCATION_LEN: u64 = 16 << 20;
++const SHARED_ALLOCATION_LEN: u64 = 16 << 20;
++
++/// The length of each Private allocation on Android: 32 MiB, so full-screen (~24 MiB) render
++/// targets fit inside pooled texture-block units rather than triggering synchronous long
++/// `vkAllocateMemory` calls on the consumer thread.
++const ANDROID_PRIVATE_ALLOCATION_LEN: u64 = 32 << 20;
++
++/// The unit allocation length for `class` on Android (`android`) or other platforms.
++pub(crate) const fn block_len_for(class: MemoryClass, android: bool) -> u64 {
++    match (class, android) {
++        (MemoryClass::Private, true) => ANDROID_PRIVATE_ALLOCATION_LEN,
++        (MemoryClass::Private, false) | (MemoryClass::Shared, _) => SHARED_ALLOCATION_LEN,
++    }
++}
++
++/// The idle age in nanoseconds on Android (`android`, 5 s so pausing scrolling does not immediately
++/// free warm texture blocks) or other platforms (250 ms).
++pub(crate) const fn idle_age_nanos_for(android: bool) -> u64 {
++    match android {
++        true => 5_000_000_000,
++        false => 250_000_000,
++    }
++}
++
++/// Whether an allocation of `len` bytes is a unit allocation for a class whose unit length is
++/// `unit_len`, rather than a long allocation made for a take longer than the unit.
++pub(crate) const fn is_unit(len: u64, unit_len: u64) -> bool {
++    len <= unit_len
++}
+ 
+ /// A block's length, and its first byte's offset in its allocation, are multiples of this, or of
+ /// the device's `bufferImageGranularity` where that is larger: no block shares a page of that
+@@ -56,8 +84,8 @@ pub(crate) const BASE_ADDRESS: u64 = 16;
+ /// block's first byte is placed at one from the allocation's.
+ const BASE_ALIGN: u64 = 2 << 20;
+ 
+-/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 250 ms, one value for every
+-/// device. An allocation is idle once it holds no live block: its idle time starts when its last
++/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 5 s on Android, 250 ms
++/// elsewhere. An allocation is idle once it holds no live block: its idle time starts when its last
+ /// live block comes back, and only a take that lands in it again ends it. A program that keeps
+ /// committing gives back what it stopped using: the free waits only for the work committed
+ /// before the allocation went idle ([`Wait`]). The
+@@ -66,7 +94,7 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// `vkAllocateMemory`; a class's reserve ([`State::whole`]) is not freed. A driver may hold a
+ /// submission made during a free for the rest of it:
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
+-pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
++pub(crate) const IDLE_AGE_NANOS: u64 = idle_age_nanos_for(cfg!(target_os = "android"));
+ 
+ /// How soon after a free of its class, in nanoseconds of [`host_time`](crate::host_time), an
+ /// allocation of the pool is counted as one remade
+@@ -171,7 +199,7 @@ impl MemoryClass {
+     const ALL: [MemoryClass; 2] = [MemoryClass::Private, MemoryClass::Shared];
+ 
+     /// No Metal counterpart: the length of the allocations the device makes for the class ahead
+-    /// of need, 16 MiB of either class.
++    /// of need: 32 MiB for Private on Android, 16 MiB otherwise.
+     ///
+     /// A [`Device::take_block`](crate::Device::take_block) is a range of one of the class's
+     /// allocations, the first with room; the block-maker thread makes another while none of the
+@@ -179,7 +207,7 @@ impl MemoryClass {
+     /// allocation of this length, which later takes share, or of its own where it is longer, which
+     /// only later takes of that length share.
+     pub const fn block_len(self) -> u64 {
+-        ALLOCATION_LEN
++        block_len_for(self, cfg!(target_os = "android"))
+     }
+ 
+     /// The gauge of the bytes of the class's live allocations.
+@@ -561,10 +589,14 @@ pub(crate) struct Block {
      /// after this one, so the block-maker thread destroys the sparse buffer before it frees any
      /// of their memory, the last of them holding the release.
      _chunks: Vec<Block>,
@@ -980,7 +1154,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f
      /// Of an exported surface's buffer in place ([`crate::Surface::buffer`]): the surface's
      /// memory, which its planes alias and which a part hands over whole
      /// (`crate::handed::Aliases`). `None` for every other block.
-@@ -576,6 +580,21 @@ impl Block {
+@@ -576,6 +608,21 @@ impl Block {
          note(&core, &memory);
          Block {
              addressed: memory.exported().then(Arc::default),
@@ -1002,7 +1176,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f
              memory,
              core,
              release: Mutex::new(None),
-@@ -586,12 +605,12 @@ impl Block {
+@@ -586,12 +633,12 @@ impl Block {
      }
  
      /// A public call handed out a device address of the block's memory, where a shader may write
@@ -1018,7 +1192,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f
              self.core.counters.count(Metric::ExportedBlocksAddressed);
          }
      }
-@@ -606,6 +625,7 @@ impl Block {
+@@ -606,6 +653,7 @@ impl Block {
              _under: None,
              _chunks: Vec::new(),
              addressed: None,
@@ -1026,7 +1200,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f
              aliases: None,
          }
      }
-@@ -620,6 +640,7 @@ impl Block {
+@@ -620,6 +668,7 @@ impl Block {
              _under: Some(under),
              _chunks: Vec::new(),
              addressed: None,
@@ -1034,7 +1208,126 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f
              aliases: None,
          }
      }
-@@ -2612,6 +2633,7 @@ pub(crate) fn sparse_block(
+@@ -690,8 +739,8 @@ struct Allocation {
+     /// the class's free bytes, and the idle rule frees it next, so the next allocation tries
+     /// device-local memory again.
+     retiring: bool,
+-    /// A long allocation, longer than [`ALLOCATION_LEN`], that holds a block of a take after the
+-    /// one it was made for, until it is idle again
++    /// A long allocation, longer than its class's unit ([`MemoryClass::block_len`]), that holds a
++    /// block of a take after the one it was made for, until it is idle again
+     /// ([`Gauges::shared_long_reused_bytes`](crate::Gauges::shared_long_reused_bytes)).
+     reused: bool,
+     /// Made by the block-maker thread while its class held no wholly free unit ([`run`]), and no
+@@ -701,11 +750,11 @@ struct Allocation {
+ }
+ 
+ impl Allocation {
+-    /// Whether it is a unit allocation, of [`ALLOCATION_LEN`], which any take that fits shares,
+-    /// where a long one, made for a take longer than the unit, serves only a take of its own
+-    /// length.
++    /// Whether it is a unit allocation, of [`MemoryClass::block_len`], which any take that fits
++    /// shares, where a long one, made for a take longer than the unit, serves only a take of its
++    /// own length.
+     fn unit(&self) -> bool {
+-        self.len <= ALLOCATION_LEN
++        is_unit(self.len, self.class.block_len())
+     }
+ 
+     /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
+@@ -719,9 +768,9 @@ impl Allocation {
+ ///
+ /// A take is the first free range of the class's allocations that fits it, in the order the
+ /// allocations were made; a long allocation serves only takes of its own length. Where none fits,
+-/// the take makes an allocation itself, of [`ALLOCATION_LEN`] or of its own length where that is
+-/// longer. A block given back is a free range of its allocation at once. The block-maker thread
+-/// ([`run`]) makes an allocation of a class while the class holds no wholly free unit
++/// the take makes an allocation itself, of [`MemoryClass::block_len`] or of its own length where
++/// that is longer. A block given back is a free range of its allocation at once. The block-maker
++/// thread ([`run`]) makes an allocation of a class while the class holds no wholly free unit
+ /// ([`State::whole`]); a take never waits for it.
+ ///
+ /// The idle rule never frees the class's reserve, its last idle unit allocation in the order they
+@@ -1254,7 +1303,7 @@ impl Pool {
+     /// Takes a block of `class` of at least `len` bytes for `core`: the first free range that
+     /// fits, in the order the allocations were made, a long allocation only for a take of its own
+     /// length; with no Vulkan call. Where none fits, a range of an allocation made here, of
+-    /// [`ALLOCATION_LEN`] or the block's length where that is longer, which the consumer's
++    /// [`MemoryClass::block_len`] or the block's length where that is longer, which the consumer's
+     /// [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
+     ///
+     /// Err: [`Limit::BlockLen`] past the device's longest allocation or buffer;
+@@ -1315,8 +1364,8 @@ impl Pool {
+     }
+ 
+     /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
+-    /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
+-    /// counted at `site`; the consumer maps the allocation first.
++    /// its own, of [`MemoryClass::block_len`] or `len` where that is longer, whose rest later takes
++    /// share, counted at `site`; the consumer maps the allocation first.
+     fn own(
+         &self,
+         core: &Core,
+@@ -1327,7 +1376,8 @@ impl Pool {
+         site: Site,
+     ) -> Result<Memory, Error> {
+         let started = crate::host_time();
+-        let mut allocation = make_allocation(core, class, len.max(ALLOCATION_LEN), Some(site))?;
++        let mut allocation =
++            make_allocation(core, class, len.max(class.block_len()), Some(site))?;
+         let made = crate::host_time();
+         allocation.made = (started, made.saturating_sub(started));
+         let bytes = allocation.len;
+@@ -1656,15 +1706,15 @@ impl State {
+         self.asked[internal.index()] || self.making == Some(internal)
+     }
+ 
+-    /// Whether the class holds a wholly free unit: a unit allocation of [`ALLOCATION_LEN`], not
+-    /// retiring, that no block holds, so a take of up to a whole unit has a free range with no
++    /// Whether the class holds a wholly free unit: a unit allocation of [`MemoryClass::block_len`],
++    /// not retiring, that no block holds, so a take of up to a whole unit has a free range with no
+     /// Vulkan call. The block-maker thread makes the class's next allocation while it holds none
+     /// ([`run`]), and the idle rule keeps the last such unit in the order made, the reserve
+     /// ([`aging`](Self::aging)): once the class is idle past [`IDLE_AGE_NANOS`], it holds that one
+     /// wholly free unit and no other. The trade: a small take that breaks the class's last whole
+     /// unit sets off an allocation beside the consumer's next calls, where a rule on the class's
+-    /// free bytes would wait until they ran low; in return a take of up to a unit, the 16 MiB
+-    /// ones among them, lands in memory made ahead once the block-maker thread has made it.
++    /// free bytes would wait until they ran low; in return a take of up to a unit lands in memory
++    /// made ahead once the block-maker thread has made it.
+     fn whole(&self, class: MemoryClass) -> bool {
+         (self.allocations[class.index()].iter())
+             .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
+@@ -1709,12 +1759,13 @@ impl State {
+ 
+     /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
+     /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
+-    /// [`ALLOCATION_LEN`], in the order the allocations were made is the reserve, the class's
+-    /// wholly free unit ([`whole`](Self::whole)): the rule neither weighs nor frees it. Takes land
+-    /// in the first allocation with room, so the last is the one they reach last, and a class whose
+-    /// takes come and go within a unit's bytes keeps its reserve with no allocation made or freed.
+-    /// A long allocation, which a take longer than the unit made for itself, is never the reserve:
+-    /// the rule frees it at its idle age, so it is not held for the device's life.
++    /// [`MemoryClass::block_len`], in the order the allocations were made is the reserve, the
++    /// class's wholly free unit ([`whole`](Self::whole)): the rule neither weighs nor frees it.
++    /// Takes land in the first allocation with room, so the last is the one they reach last, and a
++    /// class whose takes come and go within a unit's bytes keeps its reserve with no allocation
++    /// made or freed. A long allocation, which a take longer than the unit made for itself, is
++    /// never the reserve: the rule frees it at its idle age, so it is not held for the device's
++    /// life.
+     fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
+         let idle = (self.allocations[class.index()].iter())
+             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
+@@ -1821,7 +1872,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+ /// `None` where it was not made or not mapped.
+ fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
+     let started = crate::host_time();
+-    let mut allocation = make_allocation(core, class, ALLOCATION_LEN, None).ok()?;
++    let mut allocation = make_allocation(core, class, class.block_len(), None).ok()?;
+     allocation.made = (started, crate::host_time() - started);
+     (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
+     let (allocation, mapped) = core.pool.map_made(core, allocation, class, false);
+@@ -2612,6 +2663,7 @@ pub(crate) fn sparse_block(
          _under: None,
          _chunks: chunks,
          addressed: None,
@@ -1440,7 +1733,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..04ce1e04801801d829cae4cd9e799981
                  true => Ok(numbered.1.clone()),
                  false => Err(crate::pipeline::gap(
 diff --git i/crates/metal2vulkan-runtime/src/render_encoder.rs w/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7a8a64c7e 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9cce7aaf9 100644
 --- i/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ w/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -116,7 +116,7 @@ use crate::fence::Fence;
@@ -1521,7 +1814,125 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
                      chroma: Chroma::default(),
                      folded: false,
                      factors: None,
-@@ -1172,6 +1181,9 @@ fn begin(
+@@ -1097,6 +1106,97 @@ impl CommandBuffer {
+     }
+ }
+ 
++/// Whether a render pass's depth and stencil load operations overwrite every aspect present on an
++/// image of `image_aspects`.
++pub(crate) fn depth_stencil_overwrites_all(
++    image_aspects: vk::ImageAspectFlags,
++    depth_load: Option<vk::AttachmentLoadOp>,
++    stencil_load: Option<vk::AttachmentLoadOp>,
++) -> bool {
++    let overwrites = |load: vk::AttachmentLoadOp| {
++        matches!(
++            load,
++            vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE
++        )
++    };
++    let both = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
++    if image_aspects.is_empty() || !both.contains(image_aspects) {
++        return false;
++    }
++    let depth_ok = !image_aspects.contains(vk::ImageAspectFlags::DEPTH)
++        || depth_load.is_some_and(overwrites);
++    let stencil_ok = !image_aspects.contains(vk::ImageAspectFlags::STENCIL)
++        || stencil_load.is_some_and(overwrites);
++    depth_ok && stencil_ok
++}
++
++/// The images of `pass`'s attachments whose initial zero-clear (`crate::texture::Zeroing`)
++/// can be elided because `pass` is their first use in this command buffer and overwrites every
++/// aspect and texel on load (`CLEAR` or `DONT_CARE`). Walks `pass`'s fields directly so it does
++/// not bump `pass`'s test walk counters (`TARGET_WALKS`, `RESOLVE_WALKS`).
++fn elidable_overwrites(pass: &Pass, building: &Building) -> Vec<vk::Image> {
++    let overwrites = |load: vk::AttachmentLoadOp| {
++        matches!(
++            load,
++            vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE
++        )
++    };
++    let resolve_uses = |img: vk::Image| {
++        pass.colors
++            .iter()
++            .flatten()
++            .filter_map(|t| t.resolve.as_deref())
++            .chain(pass.depth.as_ref().and_then(|t| t.resolve.as_deref()))
++            .chain(pass.stencil.as_ref().and_then(|t| t.resolve.as_deref()))
++            .any(|r| r.attachment.image == img)
++    };
++    let target_loads_or_stands_in = |img: vk::Image| {
++        pass.colors
++            .iter()
++            .flatten()
++            .chain(&pass.planes)
++            .chain(&pass.depth)
++            .chain(&pass.stencil)
++            .any(|t| t.attachment.image == img && (!overwrites(t.load) || t.stand_in.is_some()))
++    };
++    let mut elidable = Vec::new();
++    let mut consider = |target: &Target, expected: vk::ImageAspectFlags| {
++        if target.stand_in.is_some() || !overwrites(target.load) {
++            return;
++        }
++        let Some(image) = target.texture.elide_image() else {
++            return;
++        };
++        let vk_img = image.vk_image();
++        if elidable.contains(&vk_img) {
++            return;
++        }
++        if image.aspects() != expected
++            || !image.can_elide_zero(pass.area)
++            || !building.can_elide_zero(vk_img)
++            || resolve_uses(vk_img)
++            || target_loads_or_stands_in(vk_img)
++        {
++            return;
++        }
++        elidable.push(vk_img);
++    };
++    for t in pass.colors.iter().flatten() {
++        consider(t, vk::ImageAspectFlags::COLOR);
++    }
++    if let Some(target) = pass.depth.as_ref().or(pass.stencil.as_ref()) {
++        if let Some(image) = target.texture.elide_image() {
++            let aspects = image.aspects();
++            let d_load = pass.depth.as_ref().map(|t| t.load);
++            let s_load = pass.stencil.as_ref().map(|t| t.load);
++            if depth_stencil_overwrites_all(aspects, d_load, s_load) {
++                consider(target, aspects);
++            }
++        }
++    }
++    elidable
++}
++
+ /// Checks `descriptor` and records its pass's first barrier, where it has one, and its
+ /// `vkCmdBeginRendering`; the visibility result buffer borrowed.
+ fn begin(
+@@ -1109,6 +1209,9 @@ fn begin(
+     if !core.feedback_loop {
+         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+     }
++    // Check before keeping this pass's textures so any earlier use of an attachment in this
++    // command buffer blocks zero-clear elision.
++    let elidable = elidable_overwrites(&pass, building);
+     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
+     // a pass that resolves nothing walks no resolve.
+     let resolves = || {
+@@ -1158,6 +1261,9 @@ fn begin(
+     building.overs_before(overs(), false)?;
+     let opens = building.opens_command_buffer();
+     let command = building.ordered_command()?;
++    for img in elidable {
++        building.note_full_overwrite(img);
++    }
+     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
+     // may have split the recording at a signal: the marks are the pass's own segment's
+     // (`crate::over::ManagedOvers`).
+@@ -1172,6 +1278,9 @@ fn begin(
          building.wrote_host();
      }
      // Every attachment over a Shared buffer is the pass's to write (`crate::coherence`).
@@ -1531,7 +1942,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
      if let Some(held) = building.coherence() {
          for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
              held.wrote(texture.shared_range(held.atom));
-@@ -1331,7 +1343,7 @@ impl RenderCommandEncoder {
+@@ -1331,7 +1440,7 @@ impl RenderCommandEncoder {
          self.pipeline = Some(state.clone());
          self.base = Some(state);
          self.words = 0;
@@ -1540,7 +1951,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
          self.chroma = Chroma::default();
          self.folded = false;
          self.route_draws();
-@@ -1447,14 +1459,31 @@ impl RenderCommandEncoder {
+@@ -1447,14 +1556,31 @@ impl RenderCommandEncoder {
          if chroma.plane_handles && !base.lowers_every_stage() {
              return Err(unplaned());
          }
@@ -1579,7 +1990,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
              }
          }
          let mut words = 0;
-@@ -1472,16 +1501,18 @@ impl RenderCommandEncoder {
+@@ -1472,16 +1598,18 @@ impl RenderCommandEncoder {
              }
          }
          let words = words & lowers;
@@ -1602,7 +2013,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
                  // SAFETY: the encoder holds the borrow, and it ends before its command buffer
                  // commits.
                  unsafe { self.building().lend_render_pipeline(&made) }
-@@ -1497,7 +1528,7 @@ impl RenderCommandEncoder {
+@@ -1497,7 +1625,7 @@ impl RenderCommandEncoder {
          };
          self.pipeline = Some(drawn);
          self.words = words;
@@ -1611,7 +2022,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
          self.chroma = chroma;
          self.folded = self.fold;
          self.push_filled = false;
-@@ -2357,6 +2388,7 @@ impl RenderCommandEncoder {
+@@ -2357,6 +2485,7 @@ impl RenderCommandEncoder {
          if buffer.is_shared() {
              building.wrote_host();
          }
@@ -1619,7 +2030,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
          if let Some(held) = building.coherence() {
              held.wrote(buffer.shared_range(held.atom));
          }
-@@ -2895,8 +2927,14 @@ impl RenderCommandEncoder {
+@@ -2895,8 +3024,14 @@ impl RenderCommandEncoder {
          };
          // What it writes of Shared memory is settled before the host sees its progress, where
          // the Shared type is not host-coherent (`crate::coherence`).
@@ -1636,7 +2047,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
                  held.wrote(match resource {
                      Resource::Buffer(buffer) => buffer.shared_range(held.atom),
                      Resource::Texture(texture) => texture.shared_range(held.atom),
-@@ -3626,9 +3664,27 @@ impl RenderCommandEncoder {
+@@ -3626,9 +3761,27 @@ impl RenderCommandEncoder {
          let draws = &compiled.draws;
          if !self.facts.held {
              self.facts
@@ -1665,7 +2076,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
              if self.facts.host {
                  if let Some(held) = (self.building.as_mut()).and_then(Building::coherence) {
                      for range in shared_writes(draws, &self.tables, held.atom) {
-@@ -4922,12 +4978,15 @@ impl RenderCommandEncoder {
+@@ -4922,12 +5075,15 @@ impl RenderCommandEncoder {
              return;
          };
          let draws = &state.inner.compiled.draws;
@@ -1688,10 +2099,33 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7
  
      /// Records the dynamic state that changed since the last draw, and the draw's topology and
 diff --git i/crates/metal2vulkan-runtime/src/submit.rs w/crates/metal2vulkan-runtime/src/submit.rs
-index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
+index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41cf9909ab 100644
 --- i/crates/metal2vulkan-runtime/src/submit.rs
 +++ w/crates/metal2vulkan-runtime/src/submit.rs
-@@ -1570,7 +1570,8 @@ impl Work {
+@@ -738,6 +738,13 @@ struct Batch {
+     /// The first failed call recording a command buffer of moves that leads a segment of it
+     /// (`crate::alias::stage`), which loses the device.
+     lost: Option<DeviceLoss>,
++    /// Placed images whose first use in this submission is a full-extent overwriting render pass
++    /// (`Segment::full_overwrites`), so `take_uploads` may transition them directly from
++    /// `UNDEFINED` to home without recording `Zeroing`.
++    elide_zeros: Vec<vk::Image>,
++    /// An earlier segment in this batch waited on an event or could read unbound resources, so
++    /// later command buffers joining this batch cannot elide initial zero-clears.
++    blocked_zeros: bool,
+ }
+ 
+ /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
+@@ -1212,7 +1219,7 @@ impl Work {
+         let upload = state.current(core)?;
+         let homes: Vec<Homing> = (held.iter())
+             .filter_map(|item| match item {
+-                Held::Texture(image) => image.homing(),
++                Held::Texture(image) => image.homing(false),
+                 _ => None,
+             })
+             .collect();
+@@ -1570,7 +1577,8 @@ impl Work {
              // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
              // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
              // `zeros_for` answered for it.
@@ -1701,6 +2135,82 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
          })
      }
  
+@@ -1872,6 +1880,7 @@ impl WorkState {
+         released: &AtomicU64,
+         value: u64,
+         through: u64,
++        elide_zeros: &[vk::Image],
+     ) -> Vec<Upload> {
+         let within = (self.sealed.iter())
+             .take_while(|upload| upload.number <= through)
+@@ -1903,7 +1912,8 @@ impl WorkState {
+             }
+             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                 // One an upload copied to or from was moved before its copy, and is held.
+-                if let Some(homing) = image.homing() {
++                let elide = elide_zeros.contains(&image.vk_image());
++                if let Some(homing) = image.homing(elide) {
+                     homes.push(homing);
+                     held.push(Held::Texture(image));
+                 }
+@@ -2281,7 +2291,29 @@ impl WorkState {
+             handed: Vec::new(),
+             flushes: None,
+             lost: None,
++            elide_zeros: Vec::new(),
++            blocked_zeros: false,
+         });
++        if !segment.waits.is_empty() {
++            group.blocked_zeros = true;
++        }
++        if !group.blocked_zeros && leads && !segment.full_overwrites.is_empty() {
++            for &image in &segment.full_overwrites {
++                let used_earlier = group.finished.iter().any(|(_, prev, _)| {
++                    prev.gpu
++                        .kept
++                        .textures
++                        .iter()
++                        .any(|texture| texture.vk_image() == Some(image))
++                });
++                if !used_earlier && !group.elide_zeros.contains(&image) {
++                    group.elide_zeros.push(image);
++                }
++            }
++        }
++        if segment.unbound_reads {
++            group.blocked_zeros = true;
++        }
+         if leads {
+             group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
+             group.starts.push(group.segments.len());
+@@ -2509,7 +2541,8 @@ impl WorkState {
+             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
+         (self.carried)
+             .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
+-        let uploads = self.take_uploads(core, released, uploaded, through);
++        let elide: &[vk::Image] = if alone { &[] } else { &batch.elide_zeros };
++        let uploads = self.take_uploads(core, released, uploaded, through, elide);
+         Some((value, alone.then_some(uploaded), uploads, batch))
+     }
+ 
+@@ -2847,7 +2880,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+     }
+     if state.flush > 0 && !sent {
+         let value = state.progress + 1;
+-        let uploads = state.take_uploads(core, &work.released, value, 0);
++        let uploads = state.take_uploads(core, &work.released, value, 0, &[]);
+         if !uploads.is_empty() {
+             state.progress = value;
+             drop(state);
+@@ -2918,6 +2951,8 @@ impl Batch {
+             handed: Vec::new(),
+             flushes: None,
+             lost: None,
++            elide_zeros: Vec::new(),
++            blocked_zeros: false,
+         }
+     }
+ }
 diff --git i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs w/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
 index 4c5a08d55aa29283e0aa51aa41dd8d04a943d919..0f14445b8cd07e38a1a1269feee182701c50aa67 100644
 --- i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
@@ -1714,6 +2224,98 @@ index 4c5a08d55aa29283e0aa51aa41dd8d04a943d919..0f14445b8cd07e38a1a1269feee18270
                      .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
                  let after = device.counters().metrics();
                  let contents = after.chroma_contents - before.chroma_contents;
+diff --git i/crates/metal2vulkan-runtime/src/tests/coherence.rs w/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index 1d4df038a4a4c81ed6047cbbd77131cec8bcd02b..20ef41bbe1d66a62ead4c64f7d7681b8bfae3900 100644
+--- i/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ w/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -1335,4 +1335,87 @@ mod on_device {
+             );
+         });
+     }
++
++    /// A small texture placed at a non-zero offset inside a much larger Shared buffer flushes
++    /// only its own atom-aligned slice rather than the entire parent buffer.
++    #[test]
++    fn every_device_opened_under_the_view_flushes_only_a_sub_buffer_textures_slice() {
++        let _recording = Recording::start();
++        const HEIGHT: u32 = 4;
++        each_device_under_the_view("coherence_sub_buffer_texture", |name, _, device, _| {
++            let atom = atom(name, &device);
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            let format = PixelFormat::RGBA8Unorm;
++            let align = (device.minimum_linear_texture_alignment(format))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let row = align.max(256);
++            let width = u32::try_from(row / 4).expect("a width");
++            let slice_len = row * u64::from(HEIGHT);
++            // Place the texture inside a buffer 16x larger than the texture itself, at a non-zero
++            // offset aligned to both `align` and `atom`.
++            let offset = align.max(atom).max(4096);
++            let buf_len = (offset + slice_len * 16).next_multiple_of(atom);
++            let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
++            d.usage = TextureUsage::SHADER_READ;
++            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 1))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let block = (device.take_block(MemoryClass::Shared, buf_len)).expect("a block");
++            let buffer = (device.new_buffer(block.id, 0, buf_len, None)).expect("a buffer");
++            let texture = (buffer.new_texture(&d, Some(4096), offset, row))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let out_block = (device.take_block(MemoryClass::Shared, slice_len)).expect("out block");
++            let out = (device.new_buffer(out_block.id, 0, slice_len, Some(0))).expect("out buf");
++            let expected_tex_atoms = texture
++                .shared_range(atom)
++                .expect("texture over Shared buffer")
++                .bytes();
++            let whole_buf_atoms = atoms(block.offset, buf_len, atom);
++            assert!(
++                expected_tex_atoms < whole_buf_atoms,
++                "{name}: texture shared_range ({expected_tex_atoms}) must be narrower than whole \
++                 parent buffer ({whole_buf_atoms})"
++            );
++            let blit = || {
++                let command_buffer = queue.command_buffer().expect("a command buffer");
++                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
++                let layout = BufferLayout {
++                    offset: 0,
++                    bytes_per_row: row,
++                    bytes_per_image: 0,
++                };
++                (encoder.copy_from_texture_to_buffer(
++                    &texture,
++                    TexturePlace::default(),
++                    [width, HEIGHT, 1],
++                    &out,
++                    layout,
++                ))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++                encoder.end_encoding();
++                run(name, &command_buffer);
++            };
++            // Warm first use, then measure second submission's flushed bytes.
++            blit();
++            let before = counters.metrics();
++            blit();
++            let made = calls(&before, &counters.metrics());
++            let into = atoms(out_block.offset, slice_len, atom);
++            let written = into
++                + if texture.copied_over().is_some() {
++                    expected_tex_atoms
++                } else {
++                    0
++                };
++            assert_eq!(
++                made,
++                one_submission(expected_tex_atoms + into, written),
++                "{name}: submission must flush only the texture's slice ({expected_tex_atoms}), \
++                 not the whole parent buffer ({whole_buf_atoms})"
++            );
++        });
++    }
+ }
 diff --git i/crates/metal2vulkan-runtime/src/tests/floor.rs w/crates/metal2vulkan-runtime/src/tests/floor.rs
 index 945e7bf920e5e959858539e5310fac73acf213fc..2c36c8b10d9d3a241c1b0a9028c03e96337f255d 100644
 --- i/crates/metal2vulkan-runtime/src/tests/floor.rs
@@ -1775,18 +2377,22 @@ index 94261c14f207058a65217150efcb89b17c2cf7c0..5bb8a176d7b88e33db82567a8f0dde6f
                  arrays: 0,
                  chroma: crate::kernel_map::Chroma::default(),
 diff --git i/crates/metal2vulkan-runtime/src/tests/memory.rs w/crates/metal2vulkan-runtime/src/tests/memory.rs
-index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
+index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..c1295dec021731c011e3a2d77f5ba11e0038a766 100644
 --- i/crates/metal2vulkan-runtime/src/tests/memory.rs
 +++ w/crates/metal2vulkan-runtime/src/tests/memory.rs
-@@ -13,10 +13,32 @@
+@@ -13,9 +13,33 @@
  //! outside its buffers, and that
  //! teardown frees everything with the gauges at zero.
  
 -use crate::fill::{plan, Plan};
+-use crate::memory::{base_align, idle_due, round, IDLE_AGE_NANOS};
+-use crate::{Error, Limit};
 +use crate::fill::{plan, skipped, Plan};
- use crate::memory::{base_align, idle_due, round, IDLE_AGE_NANOS};
- use crate::{Error, Limit};
- 
++use crate::memory::{
++    base_align, block_len_for, idle_age_nanos_for, idle_due, is_unit, round, IDLE_AGE_NANOS,
++};
++use crate::{Error, Limit, MemoryClass};
++
 +/// The fills Qualcomm's driver skips (`crate::fill::skipped`): those that start on a multiple of
 +/// 64 KiB past the buffer's start and are shorter than 64 KiB, each within the 64 KiB an update
 +/// takes.
@@ -1808,10 +2414,145 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
 +        }
 +    }
 +}
-+
+ 
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
-     let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
+@@ -110,6 +134,46 @@ fn the_idle_clock_is_due_at_the_idle_age() {
+     assert_eq!(idle_due(u64::MAX, 0), Some(u64::MAX), "no overflow");
+ }
+ 
++/// Per-class unit allocation lengths and idle ages on Android vs other targets: Android raises
++/// Private units to 32 MiB (so ~23 MiB full-screen render targets fit in pooled texture blocks)
++/// while keeping Shared at 16 MiB, and raises the idle age to 5 s (vs 250 ms elsewhere).
++#[test]
++fn per_class_unit_sizes_and_idle_ages_match_target_platform() {
++    const MIB: u64 = 1 << 20;
++    const RENDER_TARGET_BYTES: u64 = 24_117_248;
++
++    // Android sizing and idle age.
++    let android_private = block_len_for(MemoryClass::Private, true);
++    let android_shared = block_len_for(MemoryClass::Shared, true);
++    assert_eq!(android_private, 32 * MIB);
++    assert_eq!(android_shared, 16 * MIB);
++    assert!(is_unit(RENDER_TARGET_BYTES, android_private));
++    assert!(is_unit(android_private, android_private));
++    assert!(!is_unit(android_private + 1, android_private));
++    assert!(!is_unit(RENDER_TARGET_BYTES, android_shared));
++    assert_eq!(idle_age_nanos_for(true), 5_000_000_000);
++
++    // Non-Android sizing and idle age.
++    let host_private = block_len_for(MemoryClass::Private, false);
++    let host_shared = block_len_for(MemoryClass::Shared, false);
++    assert_eq!(host_private, 16 * MIB);
++    assert_eq!(host_shared, 16 * MIB);
++    assert!(!is_unit(RENDER_TARGET_BYTES, host_private));
++    assert_eq!(idle_age_nanos_for(false), 250_000_000);
++
++    // Current target matches its cfg.
++    let is_android = cfg!(target_os = "android");
++    assert_eq!(
++        MemoryClass::Private.block_len(),
++        block_len_for(MemoryClass::Private, is_android)
++    );
++    assert_eq!(
++        MemoryClass::Shared.block_len(),
++        block_len_for(MemoryClass::Shared, is_android)
++    );
++    assert_eq!(IDLE_AGE_NANOS, idle_age_nanos_for(is_android));
++}
++
+ #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+ mod on_device {
+     use crate::device::lock;
+@@ -801,7 +865,8 @@ mod on_device {
+             let counters = device.counters();
+             let before = counters.metrics();
+             let made = before.blocks_made;
+-            let len = MemoryClass::Shared.block_len();
++            let shared_len = MemoryClass::Shared.block_len();
++            let private_len = MemoryClass::Private.block_len();
+             assert!(
+                 core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared),
+                 "{name}: the first allocations as the device returns"
+@@ -813,7 +878,7 @@ mod on_device {
+                     gauges.shared_idle_bytes,
+                     gauges.private_idle_bytes
+                 ),
+-                (INTERNALS + 2, len, len),
++                (INTERNALS + 2, shared_len, private_len),
+                 "{name}: the internals and the first allocations"
+             );
+             // Each class's take site, whose allocations and takes landed ahead count apart.
+@@ -826,6 +891,7 @@ mod on_device {
+                 .into_iter()
+                 .enumerate()
+             {
++                let len = class.block_len();
+                 let start = counters.metrics();
+                 let small = (device.take_block(class, 1))
+                     .unwrap_or_else(|error| panic!("{name}: a small {class:?} block: {error}"));
+@@ -845,7 +911,7 @@ mod on_device {
+                 }
+                 let ahead = counters.metrics();
+                 let whole = (device.take_block(class, len))
+-                    .unwrap_or_else(|error| panic!("{name}: a {class:?} block of 16 MiB: {error}"));
++                    .unwrap_or_else(|error| panic!("{name}: a {class:?} block of {len}: {error}"));
+                 let taken = counters.metrics();
+                 let (was, now) = (site(&ahead, class), site(&taken, class));
+                 assert_eq!(
+@@ -856,7 +922,7 @@ mod on_device {
+                         now.takes_ahead_bytes - was.takes_ahead_bytes,
+                     ),
+                     (0, 0, 1, len),
+-                    "{name}: the 16 MiB {class:?} take did not land in the unit made ahead, \
++                    "{name}: the unit {class:?} take did not land in the unit made ahead, \
+                      {} allocations made ahead after the small take",
+                     ahead.blocks_made - start.blocks_made
+                 );
+@@ -873,8 +939,8 @@ mod on_device {
+                     metrics.block_bytes_made - before.block_bytes_made,
+                     metrics.consumer_allocations
+                 ),
+-                (4 * len, before.consumer_allocations),
+-                "{name}: two allocations of 16 MiB a class, all off this thread"
++                (2 * shared_len + 2 * private_len, before.consumer_allocations),
++                "{name}: two unit allocations a class, all off this thread"
+             );
+             assert!(
+                 metrics.maker_allocation_nanos > before.maker_allocation_nanos,
+@@ -1579,9 +1645,9 @@ mod on_device {
+             let device = device_with(&hook, physical, name);
+             let core = device.core();
+             let counters = device.counters();
+-            let unit = MemoryClass::Shared.block_len();
+             let mut blocks = Vec::new();
+             for class in CLASSES {
++                let unit = class.block_len();
+                 for _ in 0..3 {
+                     wait_until("a unit made ahead", || core.pool.stocked(class));
+                     blocks.push(
+@@ -1592,6 +1658,7 @@ mod on_device {
+                 wait_until("the reserve made ahead", || core.pool.stocked(class));
+             }
+             let whole = |class: MemoryClass| {
++                let unit = class.block_len();
+                 (core.pool.allocations(class).into_iter())
+                     .filter(|&(_, len, live, free)| len == unit && live == 0 && free == len)
+                     .count()
+@@ -1643,7 +1710,12 @@ mod on_device {
+                     gauges.shared_idle_age_nanos,
+                     gauges.private_idle_age_nanos
+                 ),
+-                (unit, unit, 0, 0),
++                (
++                    MemoryClass::Shared.block_len(),
++                    MemoryClass::Private.block_len(),
++                    0,
++                    0
++                ),
+                 "{name}: each class's reserve, unweighed"
+             );
+             let frees = core.pool.frees();
 diff --git i/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs w/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
 index 8bc264dcd4628038f0cbd4775d2b90de1a32f20f..cc54de6c7d8752b17d043e6de0817d0f9bde96fa 100644
 --- i/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
@@ -2010,8 +2751,282 @@ index f592aaf7c35c920a918faeb8273c40c716cb65ee..8d62d7f5b69b3decfaf87aa907e9c896
 +        });
 +    }
  }
+diff --git i/crates/metal2vulkan-runtime/src/tests/texture.rs w/crates/metal2vulkan-runtime/src/tests/texture.rs
+index 7bc7589702faa53de50de531dfed26bad1ab8bd3..dee0f1456df705ce17f358f083f29bf8886994eb 100644
+--- i/crates/metal2vulkan-runtime/src/tests/texture.rs
++++ w/crates/metal2vulkan-runtime/src/tests/texture.rs
+@@ -1092,6 +1092,147 @@ mod on_device {
+             );
+         }
+     }
++
++    /// Initial zero-clear elision: a newly placed single-subresource optimal texture whose first
++    /// use is a full-extent render pass overwriting every aspect (`Clear` or `DontCare`) skips
++    /// `Zeroing::record` (`texture_clears == 0`) and still moves cleanly from `UNDEFINED` to home,
++    /// while `Load`, partial render areas, mipmapped textures, depth-only passes on combined
++    /// depth-stencil, prior blits, and uncommitted full-overwrite command buffers still zero it.
++    #[test]
++    fn every_device_elides_initial_zero_clear_only_on_sound_full_overwrite_pass() {
++        use crate::tests::command::on_device::{finished, within};
++        use crate::{ClearColor, LoadAction, RenderPassDescriptor, StoreAction};
++        const SIDE: u32 = 64;
++        const ROW: u64 = SIDE as u64 * 4;
++        let instance = crate::tests::validation::instance(&[]);
++        let devices = devices_of_the_cfgs_kind(&instance);
++        assert!(
++            !devices.is_empty(),
++            "the loader lists no device of this cfg's kind"
++        );
++        for (name, physical) in devices {
++            let device = Device::new(&physical, DeviceOptions::default())
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let counters = device.counters();
++            let _grant = device
++                .grant_indices(IndexClass::Texture, 4096, 4)
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let queue = device.new_command_queue(4).expect("a queue");
++            let mut d = descriptor(
++                TextureType::Type2D,
++                PixelFormat::RGBA8Unorm,
++                [SIDE, SIDE, 1],
++            );
++            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            let whole = Region {
++                origin: [0; 3],
++                size: [SIDE, SIDE, 1],
++            };
++            let clear_pass = |tex: &Texture, load: LoadAction, width: u32| {
++                let mut rp = RenderPassDescriptor::default();
++                let c = &mut rp.color_attachments[0];
++                c.texture = Some(tex.clone());
++                c.load_action = load;
++                c.store_action = StoreAction::Store;
++                c.clear_color = ClearColor::new(1.0, 0.0, 0.0, 1.0);
++                rp.render_target_width = width;
++                rp
++            };
++
++            // 1. Full-extent Clear elides zero-clear and produces red pixels.
++            let before = counters.metrics();
++            let t_clear = device.new_texture(&d, Some(4096)).expect("clear tex");
++            let cb = queue.command_buffer().expect("cb");
++            let enc = cb
++                .render_command_encoder(&clear_pass(&t_clear, LoadAction::Clear, 0))
++                .expect("enc");
++            enc.end_encoding();
++            cb.commit().expect("commit");
++            finished(&name, &cb);
++            let after = counters.metrics();
++            assert_eq!(
++                after.texture_clears - before.texture_clears,
++                0,
++                "{name}: full-extent Clear must elide initial zero-clear"
++            );
++            let mut got = vec![0u8; (ROW * u64::from(SIDE)) as usize];
++            t_clear.image_bytes(&mut got, ROW, whole, 0, 0).expect("read");
++            assert!(
++                got.chunks_exact(4).all(|px| px == [255, 0, 0, 255]),
++                "{name}: full-extent Clear texels"
++            );
++
++            // 2. Full-extent DontCare elides zero-clear.
++            let before = counters.metrics();
++            let t_dc = device.new_texture(&d, Some(4097)).expect("dc tex");
++            let cb = queue.command_buffer().expect("cb");
++            let enc = cb
++                .render_command_encoder(&clear_pass(&t_dc, LoadAction::DontCare, 0))
++                .expect("enc");
++            enc.end_encoding();
++            cb.commit().expect("commit");
++            finished(&name, &cb);
++            let after = counters.metrics();
++            assert_eq!(
++                after.texture_clears - before.texture_clears,
++                0,
++                "{name}: full-extent DontCare must elide initial zero-clear"
++            );
++
++            // 3. Partial render_target_width does NOT elide and leaves outside area zeroed.
++            let before = counters.metrics();
++            let t_part = device.new_texture(&d, Some(4098)).expect("part tex");
++            let cb = queue.command_buffer().expect("cb");
++            let enc = cb
++                .render_command_encoder(&clear_pass(&t_part, LoadAction::Clear, SIDE / 2))
++                .expect("enc");
++            enc.end_encoding();
++            cb.commit().expect("commit");
++            finished(&name, &cb);
++            let after = counters.metrics();
++            assert_eq!(
++                after.texture_clears - before.texture_clears,
++                1,
++                "{name}: partial render area must NOT elide initial zero-clear"
++            );
++
++            // 4. An uncommitted full-overwrite cb must NOT suppress zeroing when another cb reads.
++            let before = counters.metrics();
++            let t_uncommitted = device.new_texture(&d, Some(4099)).expect("uncommitted tex");
++            let abandoned = queue.command_buffer().expect("abandoned cb");
++            let enc = abandoned
++                .render_command_encoder(&clear_pass(&t_uncommitted, LoadAction::Clear, 0))
++                .expect("enc");
++            enc.end_encoding();
++            // Do NOT commit `abandoned` before reading `t_uncommitted` via Load pass!
++            let reader = queue.command_buffer().expect("reader cb");
++            let enc = reader
++                .render_command_encoder(&clear_pass(&t_uncommitted, LoadAction::Load, 0))
++                .expect("enc");
++            enc.end_encoding();
++            reader.commit().expect("commit");
++            finished(&name, &reader);
++            drop(abandoned);
++            let after = counters.metrics();
++            assert_eq!(
++                after.texture_clears - before.texture_clears,
++                1,
++                "{name}: uncommitted full-overwrite cb must NOT elide zero-clear for reader"
++            );
++            let mut got = vec![0x5a; (ROW * u64::from(SIDE)) as usize];
++            t_uncommitted
++                .image_bytes(&mut got, ROW, whole, 0, 0)
++                .expect("read");
++            assert!(
++                got.iter().all(|&b| b == 0),
++                "{name}: reader after uncommitted Clear must see zeros"
++            );
++
++            let textures = counters.gauges().textures;
++            drop((t_clear, t_dc, t_part, t_uncommitted, queue));
++            within("textures freed", || counters.gauges().textures <= textures);
++        }
++    }
+ }
+ 
+ /// The linear row rounding of a format of `texel` bytes over the minimum linear texture
+@@ -1231,3 +1372,121 @@ fn a_render_target_in_place_ends_within_its_rows_and_its_buffer() {
+         }
+     }
+ }
++
++/// Initial zero-clear elision only permits single-level, single-layer, single-slice, single-plane
++/// images zeroed via `Zero::Color` or `Zero::DepthStencil`.
++#[test]
++fn full_overwrite_extent_gates_every_non_elidable_shape_and_zero_kind() {
++    use crate::texture::{full_overwrite_extent_of, CopyUnit, Zero};
++
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::Color), 1, 1, [1280, 2856, 1], false),
++        Some([1280, 2856])
++    );
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::DepthStencil), 1, 1, [1280, 2856, 1], false),
++        Some([1280, 2856])
++    );
++    // Non-placed (heap/imported/over-buffer) textures carry `zero: None`.
++    assert_eq!(
++        full_overwrite_extent_of(None, 1, 1, [64, 64, 1], false),
++        None
++    );
++    // Compressed / copy-zeroed textures cannot be overwritten as render attachments.
++    let copy_zero = Zero::Copy {
++        unit: CopyUnit {
++            aspect: ash::vk::ImageAspectFlags::COLOR,
++            bytes: 8,
++            block: [4, 4],
++        },
++        extent: [64, 64, 1],
++        levels: 1,
++        layers: 1,
++        volume: false,
++    };
++    assert_eq!(
++        full_overwrite_extent_of(Some(&copy_zero), 1, 1, [64, 64, 1], false),
++        None
++    );
++    // Multi-mip, multi-layer, 3D, and two-plane images must NOT elide.
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::Color), 2, 1, [64, 64, 1], false),
++        None
++    );
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::Color), 1, 2, [64, 64, 1], false),
++        None
++    );
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::Color), 1, 1, [64, 64, 4], false),
++        None
++    );
++    assert_eq!(
++        full_overwrite_extent_of(Some(&Zero::Color), 1, 1, [64, 64, 1], true),
++        None
++    );
++}
++
++/// Depth/stencil zero-clear elision requires every aspect present on the underlying `VkImage`
++/// to be overwritten by `CLEAR` or `DONT_CARE`.
++#[test]
++fn depth_stencil_overwrite_requires_every_aspect_overwritten() {
++    use crate::render_encoder::depth_stencil_overwrites_all;
++    use ash::vk;
++
++    let d = vk::ImageAspectFlags::DEPTH;
++    let s = vk::ImageAspectFlags::STENCIL;
++    let ds = d | s;
++    let clear = Some(vk::AttachmentLoadOp::CLEAR);
++    let dc = Some(vk::AttachmentLoadOp::DONT_CARE);
++    let load = Some(vk::AttachmentLoadOp::LOAD);
++
++    assert!(depth_stencil_overwrites_all(d, clear, None));
++    assert!(depth_stencil_overwrites_all(d, dc, None));
++    assert!(!depth_stencil_overwrites_all(d, load, None));
++    assert!(!depth_stencil_overwrites_all(d, None, clear));
++
++    assert!(depth_stencil_overwrites_all(s, None, clear));
++    assert!(depth_stencil_overwrites_all(s, None, dc));
++    assert!(!depth_stencil_overwrites_all(s, None, load));
++    assert!(!depth_stencil_overwrites_all(s, clear, None));
++
++    // Combined depth+stencil must overwrite BOTH aspects.
++    assert!(depth_stencil_overwrites_all(ds, clear, clear));
++    assert!(depth_stencil_overwrites_all(ds, clear, dc));
++    assert!(depth_stencil_overwrites_all(ds, dc, clear));
++    assert!(depth_stencil_overwrites_all(ds, dc, dc));
++    assert!(!depth_stencil_overwrites_all(ds, clear, None));
++    assert!(!depth_stencil_overwrites_all(ds, None, clear));
++    assert!(!depth_stencil_overwrites_all(ds, clear, load));
++    assert!(!depth_stencil_overwrites_all(ds, load, clear));
++    assert!(!depth_stencil_overwrites_all(ds, None, None));
++
++    // Non-depth/stencil aspects are always rejected.
++    assert!(!depth_stencil_overwrites_all(
++        vk::ImageAspectFlags::COLOR,
++        clear,
++        clear
++    ));
++    assert!(!depth_stencil_overwrites_all(
++        vk::ImageAspectFlags::empty(),
++        clear,
++        clear
++    ));
++}
++
++/// Narrowed byte spans for textures over Shared buffers cover the exact plane slice (and the
++/// bounding span across both planes for two-plane textures), never under-covering `image.bytes`
++/// for in-place linear images.
++#[test]
++fn named_texture_byte_span_covers_exact_slice_and_second_plane() {
++    use crate::texture::{image_named_span, union_span};
++
++    // Copied texture at offset 4096 inside a larger parent buffer: exact rows span.
++    assert_eq!(image_named_span(4096, 16, 256, 8192, false), 4096..8192);
++    // In-place linear image whose driver memory requirement exceeds `height * pitch`: widened.
++    assert_eq!(image_named_span(4096, 16, 256, 6144, true), 4096..10240);
++    // Two-plane texture (luma at 4096..8192, chroma at 16384..18432): covers both planes.
++    assert_eq!(union_span(4096..8192, 16384..18432), 4096..18432);
++    assert_eq!(union_span(16384..18432, 4096..8192), 4096..18432);
++}
 diff --git i/crates/metal2vulkan-runtime/src/texture.rs w/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df1a2a8212 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca45553100e8deca 100644
 --- i/crates/metal2vulkan-runtime/src/texture.rs
 +++ w/crates/metal2vulkan-runtime/src/texture.rs
 @@ -240,10 +240,10 @@ pub(crate) struct TextureInner {
@@ -2029,7 +3044,158 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      /// The usage its views take where their format is not the image's, or the image is extended
      /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
      /// that the format's features hold. `None` where its views take the image's.
-@@ -2702,11 +2702,10 @@ struct Plan {
+@@ -363,6 +363,8 @@ struct Texels {
+     /// It holds its texels as words ([`TexelForm`]'s `words`), counted live
+     /// ([`Gauges::word_texture_buffers`](crate::Gauges::word_texture_buffers)).
+     words: bool,
++    /// The byte length of `view` (`VkBufferViewCreateInfo::range`).
++    range: u64,
+ }
+ 
+ /// A texture's view of its image's shadow (`TextureInner::shadow`).
+@@ -688,6 +690,11 @@ pub(crate) struct Image {
+     /// How the move home zeroes it, for an image the runtime places for a texture of its own
+     /// (`Source::Plain` and `Source::Managed`); `None` for every other image.
+     zero: Option<Zero>,
++    /// The 2D extent `[width, height]` whose full-area overwriting render pass (`CLEAR` or
++    /// `DONT_CARE` on every aspect) can elide this image's initial `Zeroing`: `Some` only for
++    /// single-level, single-layer, single-slice, single-plane placed images whose `zero` is a
++    /// colour or depth-stencil clear.
++    full_overwrite_extent: Option<[u32; 2]>,
+     /// The mark of the last release of a texture over it, its own or a view's ([`TextureInner`]'s
+     /// drop): what the work that could reach it through their views and set 1 had committed by
+     /// then. Its release waits for that, not for the commits made by the time its last holder,
+@@ -826,10 +833,14 @@ pub(crate) struct ResolveCopy {
+ 
+ /// What holds the memory an image lies in that is not its own.
+ enum Under {
+-    /// A heap texture's block, and the image's first byte there; `None` for a Shared heap's
++    /// A heap texture's block, and the exact byte range `start..end` the image (and any second
++    /// plane) occupies within the block; `None` for a `Memoryless` texture or a Shared heap's
+     /// texture on a device without unified memory, whose image is one of its own
+     /// ([`Device::new_heap_texture`]).
+-    Heap { block: Arc<Block>, at: Option<u64> },
++    Heap {
++        block: Arc<Block>,
++        span: Option<Range<u64>>,
++    },
+     /// The buffer a texture over a buffer lies over: its block, or its device copy.
+     Buffer { _buffer: Buffer },
+     /// A surface plane's image in place ([`Device::new_exported_surface`]): the opaque
+@@ -1118,11 +1129,29 @@ impl Image {
+         !self.homed.load(Ordering::Relaxed)
+     }
+ 
++    /// The Vulkan image handle.
++    pub(crate) fn vk_image(&self) -> vk::Image {
++        self.image
++    }
++
++    /// Every aspect of the image's format.
++    pub(crate) fn aspects(&self) -> vk::ImageAspectFlags {
++        self.aspects
++    }
++
++    /// Whether an initial full-extent overwriting render pass of area `area` can elide this
++    /// image's `Zeroing` (checked during render-pass encoding as a fast pre-filter; the final
++    /// decision is made under the work lock in [`homing`](Self::homing)).
++    pub(crate) fn can_elide_zero(&self, area: [u32; 2]) -> bool {
++        self.full_overwrite_extent == Some(area) && !self.homed.load(Ordering::Relaxed)
++    }
++
+     /// The image's move from the layout it is made in to its home layout, where no upload has
+     /// recorded it yet: recorded once, by the upload that is to hold the image (a drawable's once
+     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
+-    /// two moves where it has one ([`Zero`]). Under the work lock.
+-    pub(crate) fn homing(&self) -> Option<Homing> {
++    /// two moves where it has one ([`Zero`]) unless `elide_zero` is set because the submission's
++    /// first use overwrites every aspect and texel on load. Under the work lock.
++    pub(crate) fn homing(&self, elide_zero: bool) -> Option<Homing> {
+         // A surface's plane is moved, where it owes a move, by its making's command buffer
+         // ([`making_move`](Self::making_move)).
+         if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
+@@ -1143,7 +1172,7 @@ impl Image {
+             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+             .image(self.image)
+             .subresource_range(whole(self.aspects));
+-        let Some(zero) = self.zero else {
++        let Some(zero) = self.zero.filter(|_| !elide_zero) else {
+             let first = barrier
+                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
+                 .src_access_mask(vk::AccessFlags2::NONE)
+@@ -1338,6 +1367,7 @@ impl Image {
+             homed: AtomicBool::new(false),
+             released: Mutex::new(None),
+             zero: None,
++            full_overwrite_extent: None,
+             imported: None,
+             drawable: None,
+             plane: None,
+@@ -2045,6 +2075,7 @@ impl Device {
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,
++            full_overwrite_extent: None,
+             drawable: Some(Drawable {
+                 turn: Mutex::new(Turn::New),
+                 from_present: AtomicBool::new(false),
+@@ -2299,14 +2330,17 @@ impl Device {
+                     bind,
+                     Some(Under::Heap {
+                         block,
+-                        at: Some(at),
++                        span: Some(at..at),
+                     }),
+                 )
+             }
+             // An image of its own in device memory (`heap_source`): a Shared heap's on a device
+             // without unified memory, a memoryless one's in any heap; the texture holds the heap's
+             // block, as one in it does.
+-            Source::HeapOwn(block, _) => (Bind::Pooled, Some(Under::Heap { block, at: None })),
++            Source::HeapOwn(block, _) => (
++                Bind::Pooled,
++                Some(Under::Heap { block, span: None }),
++            ),
+             Source::Over(..)
+                 if named
+                     .as_ref()
+@@ -2363,6 +2397,13 @@ impl Device {
+             made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
+         }
+         let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
++        if let Some(Under::Heap {
++            span: Some(span), ..
++        }) = &mut block
++        {
++            let total = planed_end.unwrap_or(bytes).max(bytes);
++            span.end = span.start.saturating_add(total);
++        }
+         // The import's range the image's memory is: its bytes from its place.
+         let imported = acquired.map(|(buffer, offset)| Imported {
+             buffer,
+@@ -2451,6 +2492,13 @@ impl Device {
+         if let Some(plane) = plane.as_ref().filter(|_| unmoved) {
+             plane.homed.store(true, Ordering::Relaxed);
+         }
++        let full_overwrite_extent = full_overwrite_extent_of(
++            zero.as_ref(),
++            d.mipmap_level_count,
++            shape.layers,
++            shape.extent,
++            plane.is_some(),
++        );
+         let image = Arc::new(Image {
+             core: Arc::clone(core),
+             image,
+@@ -2489,6 +2537,7 @@ impl Device {
+             homed: AtomicBool::new(unmoved),
+             released: Mutex::new(None),
+             zero,
++            full_overwrite_extent,
+             drawable: None,
+             plane,
+             _under: block,
+@@ -2702,11 +2751,10 @@ struct Plan {
      read: bool,
      /// Whether the texture has a storage view.
      storage: bool,
@@ -2045,7 +3211,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      /// Whether a storage view of the plan's format reads without a format: the format's
      /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, the format query a translator's
      /// storage read by the formats' own bits takes, which a device without
-@@ -3717,7 +3716,20 @@ fn planned(
+@@ -3717,7 +3765,20 @@ fn planned(
          return Err(gap(TextureFormatCause::SecondPlane));
      }
      let profile = core.translator.profile();
@@ -2067,7 +3233,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      // A texture that renders through its word is an image of the word's format that lists its
      // own (`Plan::attachment_word`).
      if let Some(word) = plan.attachment_word {
-@@ -3730,14 +3742,13 @@ fn planned(
+@@ -3730,14 +3791,13 @@ fn planned(
          }
      }
      plan.view_formats = view_formats;
@@ -2087,7 +3253,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      }
      // A square 2D array of six slices or more is made cube-compatible where the device's image
      // format query takes the flag (`Plan::cube`).
-@@ -3960,18 +3971,55 @@ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::Form
+@@ -3960,18 +4020,55 @@ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::Form
          && profile.supports_format(mapping.format, FormatUsage::StorageImageWriteWithoutFormat)
  }
  
@@ -2152,7 +3318,15 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
  }
  
  /// Whether textures of `texture_type` are multisampled, which Metal's shaders only read (the
-@@ -4998,8 +5046,8 @@ impl Made {
+@@ -4443,6 +4540,7 @@ fn second_plane(
+         homed: AtomicBool::new(false),
+         released: Mutex::new(None),
+         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
++        full_overwrite_extent: None,
+         imported: None,
+         drawable: None,
+         plane: None,
+@@ -4998,8 +5096,8 @@ impl Made {
              ),
              _ => None,
          };
@@ -2163,7 +3337,148 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
          let storage = match plan.storage.then_some((plan.format, own)).or(twin) {
              Some(format) => Some(view(
                  storage_view_type(shape.view_type),
-@@ -5634,9 +5682,9 @@ impl TextureInner {
+@@ -5592,6 +5690,46 @@ impl TextureInner {
+     }
+ }
+ 
++/// Returns the 2D extent `[width, height]` eligible for initial zero-clear elision on a full
++/// overwriting render pass, or `None` if the image has multiple levels/layers/slices/planes or is
++/// not cleared by `Zero::Color` / `Zero::DepthStencil`.
++pub(crate) fn full_overwrite_extent_of(
++    zero: Option<&Zero>,
++    levels: u32,
++    layers: u32,
++    extent: [u32; 3],
++    two_plane: bool,
++) -> Option<[u32; 2]> {
++    (matches!(zero, Some(Zero::Color | Zero::DepthStencil))
++        && levels == 1
++        && layers == 1
++        && extent[2] == 1
++        && !two_plane)
++        .then_some([extent[0], extent[1]])
++}
++
++/// Byte span relative to a parent buffer covered by an `InPlace` or `Copied` texture plane.
++pub(crate) fn image_named_span(
++    offset: u64,
++    height: u32,
++    bytes_per_row: u64,
++    image_bytes: u64,
++    in_place: bool,
++) -> Range<u64> {
++    let rows = u64::from(height).saturating_mul(bytes_per_row);
++    let len = if in_place {
++        rows.max(image_bytes)
++    } else {
++        rows
++    };
++    offset..offset.saturating_add(len)
++}
++
++/// Bounding union of two byte spans within the same buffer.
++pub(crate) fn union_span(a: Range<u64>, b: Range<u64>) -> Range<u64> {
++    a.start.min(b.start)..a.end.max(b.end)
++}
++
+ impl TextureInner {
+     /// The block of the heap its image lies in, where it is a heap's texture: the block a
+     /// `use_heap` declaration names.
+@@ -5602,6 +5740,80 @@ impl TextureInner {
+         }
+     }
+ 
++    /// For a texture placed directly in a heap's block, the byte range `start..end` its image
++    /// (and any second plane) occupies within that block.
++    pub(crate) fn heap_block_range(&self) -> Option<Range<u64>> {
++        match &self.image_of()?._under {
++            Some(Under::Heap {
++                span: Some(span), ..
++            }) => Some(span.clone()),
++            _ => None,
++        }
++    }
++
++    /// For a texture with `named` bytes in a buffer, the exact byte span `start..end` relative to
++    /// `named.buffer` occupied by this texture (including any second plane). `None` if no narrower
++    /// span can be proven (caller falls back to the entire `named.buffer`).
++    fn named_byte_span(&self) -> Option<Range<u64>> {
++        let named = self.named.as_ref()?;
++        match (&self.body, named.form) {
++            (Body::Texels(texels), _) => {
++                let place = named.places.first()?;
++                Some(place.offset..place.offset.saturating_add(texels.range))
++            }
++            (Body::Image(image), Form::InPlace | Form::Copied(_)) => {
++                let place = named.places.first()?;
++                let mut span = image_named_span(
++                    place.offset,
++                    self.descriptor.height,
++                    place.bytes_per_row,
++                    image.bytes,
++                    named.form == Form::InPlace,
++                );
++                let second = self
++                    .planes
++                    .as_ref()
++                    .or_else(|| self.view.as_ref().and_then(|v| v.parent.planes.as_ref()));
++                if let Some(planes) = second {
++                    let plane_named = planes.plane.inner.named.as_ref()?;
++                    if !Arc::ptr_eq(&named.buffer, &plane_named.buffer) {
++                        return None;
++                    }
++                    let plane_span = planes.plane.inner.named_byte_span()?;
++                    span = union_span(span, plane_span);
++                }
++                Some(span)
++            }
++            (Body::Image(_), Form::Managed) => {
++                let unit = self.unit?;
++                let d = &self.descriptor;
++                let per_level = slices(d);
++                if per_level == 0 || named.places.is_empty() {
++                    return None;
++                }
++                let block_bytes = u64::from(unit.bytes);
++                let [bw, bh] = unit.block;
++                let mut start = u64::MAX;
++                let mut end = 0u64;
++                for (at, place) in named.places.iter().enumerate() {
++                    let level = at as u32 / per_level;
++                    let [width, height, depth] =
++                        [d.width, d.height, d.depth].map(|e| (e >> level).max(1));
++                    let row = u64::from(width.div_ceil(bw)) * block_bytes;
++                    let rows = u64::from(height.div_ceil(bh));
++                    let images = u64::from(depth);
++                    let span = (images - 1)
++                        .saturating_mul(place.bytes_per_image)
++                        .saturating_add((rows - 1).saturating_mul(place.bytes_per_row))
++                        .saturating_add(row);
++                    start = start.min(place.offset);
++                    end = end.max(place.offset.saturating_add(span));
++                }
++                (start < end).then_some(start..end)
++            }
++        }
++    }
++
+     /// Its image's placement in its heap, where it was placed in one (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+         self.place.as_ref()
+@@ -5615,6 +5827,12 @@ impl TextureInner {
+         }
+     }
+ 
++    /// The Vulkan image handle of this texture (or of a view's parent image); `None` for a
++    /// texture buffer.
++    pub(crate) fn vk_image(&self) -> Option<vk::Image> {
++        self.image_of().map(|image| image.image)
++    }
++
+     /// Its image, on a path a texture buffer never reaches: each call that would take one there
+     /// refuses it first (copies and blits, render pass attachments, views, drawables and the
+     /// copies over buffers, whose texture is never one), and a texture buffer takes no upload.
+@@ -5634,9 +5852,9 @@ impl TextureInner {
          let [level, layer] = self.base();
          let image = self.imaged().image;
          let storage = vk::ImageUsageFlags::STORAGE;
@@ -2175,7 +3490,23 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
              None => (self.format, (self.views_usage).map(|usage| usage & storage)),
          };
          let mut views = Vec::with_capacity(levels as usize);
-@@ -6066,15 +6114,18 @@ impl Texture {
+@@ -5746,6 +5964,15 @@ impl TextureInner {
+ }
+ 
+ impl Texture {
++    /// No Metal counterpart: for a texture placed directly in a heap's block
++    /// ([`Device::new_heap_texture`], [`Device::new_heap_texture_for_views`], or a view of one),
++    /// the exact byte range `start..end` its image (and any second plane) occupies within the
++    /// heap's block; `None` for any other texture (including `Memoryless` and non-unified Shared
++    /// heap textures backed by memory of their own).
++    pub fn heap_block_range(&self) -> Option<Range<u64>> {
++        self.inner.heap_block_range()
++    }
++
+     /// A Managed texture's named bytes ([`Device::new_managed_texture`]), as a handle of the
+     /// buffer, and their places, one for each level and, within it, each slice. `None` for any
+     /// other texture.
+@@ -6066,15 +6293,18 @@ impl Texture {
          // An 8-bit sRGB texture's storage view is its UNORM twin's, not of its own format.
          let root = (inner.view.as_ref()).map_or(inner, |view| &view.parent);
          let extended = plan.storage && (image.storage.is_none() || root.twin.is_some());
@@ -2199,7 +3530,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
          if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
              plan.sampled = None;
          }
-@@ -6099,7 +6150,7 @@ impl Texture {
+@@ -6099,7 +6329,7 @@ impl Texture {
                  false => shape.view_type,
              };
              let (format, usage) = match twin.filter(|_| stored) {
@@ -2208,7 +3539,19 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
                  None => (plan.format, views_usage.map(|usage| usage & role)),
              };
              // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
-@@ -7625,13 +7676,26 @@ pub(crate) trait TextureObject {
+@@ -6780,6 +7010,11 @@ pub(crate) trait TextureObject {
+         self.object().imaged().image
+     }
+ 
++    /// Its underlying `Image` for initial zero-clear elision checks; `None` for a texture buffer.
++    fn elide_image(&self) -> Option<&Arc<Image>> {
++        self.object().image_of()
++    }
++
+     /// Whether it is a texture buffer, whose texels are its buffer's bytes, read through a buffer
+     /// view: no copy, blit, pass or view of an image reaches it.
+     fn texels(&self) -> bool {
+@@ -7625,13 +7860,26 @@ pub(crate) trait TextureObject {
          (written && !stored).then_some(d.pixel_format)
      }
  
@@ -2238,13 +3581,110 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      /// Whether it is a view with a storage element through the storage usage its image took for
      /// the view's format alone (`View`'s `extended`), which
      /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
-@@ -7898,6 +7962,30 @@ pub(crate) trait TextureObject {
+@@ -7859,25 +8107,73 @@ pub(crate) trait TextureObject {
+     /// texture, a texture buffer among them.
+     fn bound(&self) -> Option<crate::blit::Span> {
+         let image = self.object().image_of()?;
+-        let (buffer, base) = match &image._under {
++        match &image._under {
+             Some(Under::Heap {
+                 block,
+-                at: Some(at),
+-            }) => block.memory.range(*at),
+-            _ => self.in_place().map(|rows| (rows.buffer, rows.offset))?,
+-        };
+-        Some(crate::blit::Span {
+-            buffer,
+-            base,
+-            len: image.bytes,
+-        })
++                span: Some(span),
++            }) => {
++                let (buffer, base) = block.memory.range(span.start);
++                Some(crate::blit::Span {
++                    buffer,
++                    base,
++                    len: span.end.saturating_sub(span.start),
++                })
++            }
++            _ => {
++                let rows = self.in_place()?;
++                Some(crate::blit::Span {
++                    buffer: rows.buffer,
++                    base: rows.offset,
++                    len: image.bytes,
++                })
++            }
++        }
+     }
+ 
+-    /// The Shared memory of the buffer it lies over or names the bytes of, where it has one
+-    /// ([`BufferObject::shared_range`]): what the flushes and invalidates of Shared memory name
+-    /// (`crate::coherence`).
++    /// The Shared memory range this texture actually occupies, widened to whole atoms of `atom`
++    /// bytes: what the flushes and invalidates of Shared memory name (`crate::coherence`).
++    ///
++    /// For a texture over a Shared buffer (in place, copied, Managed, multi-plane, or texture
++    /// buffer), this covers the texture's exact byte slice within its parent buffer (including any
++    /// second plane), falling back to the whole buffer only if no narrower span is known. For a
++    /// texture bound directly in a Shared heap's block, this covers the image's exact byte range
++    /// within the heap's block.
+     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
+-        (self.object().named.as_ref()).and_then(|named| named.buffer.shared_range(atom))
++        let inner = self.object();
++        if let Some(named) = &inner.named {
++            let Some(span) = inner.named_byte_span() else {
++                return named.buffer.shared_range(atom);
++            };
++            let len = span.end.saturating_sub(span.start);
++            if matches!(inner.body, Body::Texels(ref texels) if texels.words) {
++                let (block, copy) = named.buffer.held();
++                if copy.is_some() {
++                    return None;
++                }
++                return crate::coherence::Range::of_block(
++                    &block.memory,
++                    named.buffer.block_offset().saturating_add(span.start),
++                    len,
++                    atom,
++                );
++            }
++            return named.buffer.shared_span(span.start, len, atom);
++        }
++        if let Some(image) = inner.image_of() {
++            if let Some(Under::Heap {
++                block,
++                span: Some(span),
++            }) = &image._under
++            {
++                return crate::coherence::Range::of_block(
++                    &block.memory,
++                    span.start,
++                    span.end.saturating_sub(span.start),
++                    atom,
++                );
++            }
++        }
++        None
+     }
+ 
+     /// Whether the host reads the GPU's writes to it with no copy: a texture in place over a
+@@ -7898,6 +8194,39 @@ pub(crate) trait TextureObject {
          })
      }
  
-+    /// Whether its backing Shared buffer lies in a host-tracked block (`Device::take_tracked_block`).
++    /// Whether its backing Shared buffer or heap lies in a host-tracked block
++    /// (`Device::take_tracked_block`).
 +    fn is_host_tracked(&self) -> bool {
-+        (self.object().named.as_ref()).is_some_and(|named| named.buffer.is_host_tracked())
++        if let Some(named) = self.object().named.as_ref() {
++            return named.buffer.is_host_tracked();
++        }
++        if let Some(image) = self.object().image_of() {
++            if let Some(Under::Heap { block, .. }) = &image._under {
++                return block.host_tracked;
++            }
++        }
++        false
 +    }
 +
 +    /// The block ID if this texture lies in a host-tracked block (buffer or heap).
@@ -2269,7 +3709,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
      /// The buffer it lies over, in any form: a texture made over a buffer, a view of one, a
      /// texture buffer. An encoder that names it names that buffer (`crate::capture::Names`).
      fn over_buffer(&self) -> Option<&Arc<BufferInner>> {
-@@ -7947,7 +8035,7 @@ pub(crate) trait TextureObject {
+@@ -7947,7 +8276,7 @@ pub(crate) trait TextureObject {
              shared: named.buffer.is_shared(),
              class: device_copy.is_none().then_some(block.memory.class),
              imported: device_copy.is_none() && block.memory.imported(),
@@ -2278,6 +3718,22 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df
              kind: OverCopyKind {
                  cause,
                  pixel_format: d.pixel_format,
+@@ -9004,6 +9333,7 @@ impl Device {
+                 elements,
+                 writes: form.writes,
+                 words: form.words.is_some(),
++                range,
+             }),
+             format: form.format,
+             storage_reads: form.reads,
+@@ -9279,6 +9609,7 @@ impl Device {
+             released: Mutex::new(None),
+             imported: None,
+             zero: None,
++            full_overwrite_extent: None,
+             drawable: None,
+             plane: None,
+             _under: Some(Under::Surface {
 diff --git i/crates/metal2vulkan-validation/profiles/runtime-floor.json w/crates/metal2vulkan-validation/profiles/runtime-floor.json
 index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..ee90c5938cb479ed51af83c7ef429dd058dadff8 100644
 --- i/crates/metal2vulkan-validation/profiles/runtime-floor.json

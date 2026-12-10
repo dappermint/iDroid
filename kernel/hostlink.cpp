@@ -517,37 +517,58 @@ struct SharedHardware {
   // Lock-free single-producer / multi-consumer sensor ring; futex-woken on push.
   std::atomic<uint32_t> sensor_write_idx;
   SensorRingSlot ring[kSensorRingSize];
+
+  // Process-shared host network state cache (seqlock + single-writer refresh lock).
+  shm::Lock net_lock;
+  std::atomic<uint32_t> net_seq;
+  NetState net_state;
 };
 
 std::atomic<SharedHardware*> g_hw_shm{nullptr};
-pthread_mutex_t g_hw_shm_lock = PTHREAD_MUTEX_INITIALIZER;
 
 SharedHardware* hw_shm() {
   if (SharedHardware* p = g_hw_shm.load(std::memory_order_acquire)) return p;
-  pthread_mutex_lock(&g_hw_shm_lock);
-  SharedHardware* p = g_hw_shm.load(std::memory_order_relaxed);
-  if (!p) {
-    const char* dir = path::shm_dir();
-    if (dir && dir[0]) {
-      mkdir(dir, 0777);
-      char f[path::kMax + 64];
-      snprintf(f, sizeof f, "%s/idroid-hw", dir);
-      int fd = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-      if (fd >= 0) {
-        struct stat st{};
-        if (fstat(fd, &st) == 0 && st.st_size < static_cast<off_t>(sizeof(SharedHardware)))
-          (void)ftruncate(fd, static_cast<off_t>(sizeof(SharedHardware)));
-        void* m = mmap(nullptr, sizeof(SharedHardware), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (m != MAP_FAILED) {
-          p = static_cast<SharedHardware*>(m);
-          g_hw_shm.store(p, std::memory_order_release);
-        }
-      }
+  const char* dir = path::shm_dir();
+  if (!dir || !dir[0]) return nullptr;
+  mkdir(dir, 0777);
+  char f[path::kMax + 64];
+  snprintf(f, sizeof f, "%s/idroid-hw", dir);
+  int fd = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0) return nullptr;
+  struct stat st{};
+  if (fstat(fd, &st) == 0 && st.st_size < static_cast<off_t>(sizeof(SharedHardware)))
+    (void)ftruncate(fd, static_cast<off_t>(sizeof(SharedHardware)));
+  void* m = mmap(nullptr, sizeof(SharedHardware), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (m == MAP_FAILED) return nullptr;
+  auto* p = static_cast<SharedHardware*>(m);
+  SharedHardware* expected = nullptr;
+  if (!g_hw_shm.compare_exchange_strong(expected, p, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    munmap(m, sizeof(SharedHardware));
+    return expected;
+  }
+  return p;
+}
+
+bool net_state_read_from(const SharedHardware* hw, NetState* out) {
+  for (int tries = 0; tries < 64; ++tries) {
+    uint32_t s1 = hw->net_seq.load(std::memory_order_acquire);
+    if (s1 & 1) {
+#ifdef __aarch64__
+      asm volatile("yield");
+#endif
+      continue;
+    }
+    NetState tmp = hw->net_state;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    uint32_t s2 = hw->net_seq.load(std::memory_order_acquire);
+    if (s1 == s2) {
+      if (tmp.updated_sec == 0) return false;
+      *out = tmp;
+      return true;
     }
   }
-  pthread_mutex_unlock(&g_hw_shm_lock);
-  return p;
+  return false;
 }
 
 void hw_publish_battery(uint32_t level, uint32_t flags, uint32_t voltage_mv, int32_t temp_cC) {
@@ -980,6 +1001,37 @@ uint32_t sensor_read(uint32_t* cursor, SensorSample* out, uint32_t max_count) {
   }
   *cursor = c;
   return n;
+}
+
+bool net_state_read(NetState* out) {
+  SharedHardware* hw = hw_shm();
+  if (!hw || !out) return false;
+  return net_state_read_from(hw, out);
+}
+
+bool net_state_get_or_refresh(int64_t now_sec, int64_t max_age_sec,
+                              void (*refresh)(int64_t now_sec, NetState* out), NetState* out) {
+  SharedHardware* hw = hw_shm();
+  if (!hw || !out) return false;
+  if (net_state_read_from(hw, out) && now_sec >= out->updated_sec &&
+      now_sec - out->updated_sec < max_age_sec) {
+    return true;
+  }
+  shm::Hold h(hw->net_lock);
+  if (net_state_read_from(hw, out) && now_sec >= out->updated_sec &&
+      now_sec - out->updated_sec < max_age_sec) {
+    return true;
+  }
+  NetState fresh{};
+  refresh(now_sec, &fresh);
+  uint32_t s = hw->net_seq.load(std::memory_order_relaxed);
+  if (s & 1) ++s;  // recover if a previous writer died mid-update
+  hw->net_seq.store(s + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  hw->net_state = fresh;
+  hw->net_seq.store(s + 2, std::memory_order_release);
+  *out = fresh;
+  return true;
 }
 
 void start() {

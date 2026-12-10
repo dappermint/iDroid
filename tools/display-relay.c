@@ -25,13 +25,16 @@ enum { kMaxFds = 64 };
 // One packet from `from` to `to`. 0 once either end is gone.
 static int carry(int from, int to) {
   char data[8192];
-  char control[CMSG_SPACE(sizeof(int) * kMaxFds)];
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(sizeof(int) * kMaxFds)];
+  } control;
   struct iovec iov = {data, sizeof data};
   struct msghdr msg = {0};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  msg.msg_control = control;
-  msg.msg_controllen = sizeof control;
+  msg.msg_control = control.buf;
+  msg.msg_controllen = sizeof control.buf;
   ssize_t n;
   do n = recvmsg(from, &msg, MSG_CMSG_CLOEXEC);
   while (n < 0 && errno == EINTR);
@@ -39,6 +42,7 @@ static int carry(int from, int to) {
   // The control data goes on as it came: the descriptors in it are this process's now.
   iov.iov_len = (size_t)n;
   msg.msg_flags = 0;
+  if (msg.msg_controllen == 0) msg.msg_control = NULL;
   ssize_t sent;
   do sent = sendmsg(to, &msg, MSG_NOSIGNAL);
   while (sent < 0 && errno == EINTR);

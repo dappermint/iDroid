@@ -53,15 +53,15 @@ final class Gpu {
         try {
             installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
             log.delete();
-            // The frames go to this app's window through the relay the package carries for a
-            // host of another user (the development boot's): for this one it only connects.
+            // The host runs as this app's own UID, so it connects directly to our abstract display
+            // link socket without spawning libidroidrelay.so.
             // For debugging, a file gpu-host.args beside the root, one argument a line: the
             // host's options in place of -v (--trace: a line for each command buffer).
             List<String> cmd = new ArrayList<>();
             cmd.add(host.getPath());
             List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
             if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
-            Collections.addAll(cmd, "--display", libs + "/libidroidrelay.so", SOCKET);
+            Collections.addAll(cmd, "--display", "direct", SOCKET);
             ProcessBuilder b = new ProcessBuilder(cmd)
                     .directory(dir)
                     .redirectErrorStream(true)

@@ -105,6 +105,34 @@ std::atomic<uint32_t>* sensor_seq_word();
 // Returns the number of samples copied into out.
 uint32_t sensor_read(uint32_t* cursor, SensorSample* out, uint32_t max_count);
 
+// Process-shared snapshot of host network state (from NetLink's .netlink-state or
+// Linux getifaddrs), cached in the shared hardware mapping so at most one process
+// refreshes every 2 seconds across all guest processes.
+struct NetState {
+  int64_t updated_sec;     // CLOCK_MONOTONIC seconds (> 0 when populated)
+  uint16_t dns_port;       // NetLink local DNS port (0 if NetLink not running)
+  uint8_t ipv6_dns;        // non-zero if NetLink listens on [::1]:dns_port
+  uint8_t has_ipv6;        // non-zero if a global IPv6 address is present
+  uint32_t ipv4;           // network byte order
+  uint32_t mask;           // network byte order
+  uint32_t bcast;          // network byte order
+  uint32_t gw;             // network byte order
+  uint32_t mtu;
+  uint32_t host_lo_idx;
+  uint32_t host_en0_idx;
+  uint8_t ipv6[16];
+  uint8_t mac[6];
+  char host_iface[32];
+};
+
+// Lock-free seqlock read of the process-shared NetState cache.
+bool net_state_read(NetState* out);
+// Returns cached NetState from shared memory if fresh (< max_age_sec); otherwise takes a
+// process-shared refresh lock, re-checks freshness, invokes refresh(now_sec, out) once, and
+// publishes to shared memory. Returns false only if shared memory is unavailable.
+bool net_state_get_or_refresh(int64_t now_sec, int64_t max_age_sec,
+                              void (*refresh)(int64_t now_sec, NetState* out), NetState* out);
+
 // The panel is switched on or off (it starts on).
 void power(bool on);
 

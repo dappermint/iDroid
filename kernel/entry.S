@@ -101,7 +101,24 @@ idroid_fast_svc_entry:
     mrs x0,  nzcv
     str x0,  [x16, #MC_PSTATE]
 
-    // Preserve guest SIMD/FP q0..q31 (outside sigaltstack).
+    // Switch to host stack (strictly inside [th + 8KiB, th + 256KiB) so current_thread()
+    // and sigaltstack both recognize it), host shadow call stack (x18), and bionic TLS.
+    add x0,  x17, #0x40, lsl #12        // th + 0x40000
+    sub sp,  x0,  #32                   // th + 0x3ffe0 (16-byte aligned)
+    mov x29, #0
+    ldr x18, [x17, #TH_X18]
+    ldr x0,  [x17, #TH_TPIDR]
+    msr tpidr_el0, x0
+
+    // Try pure-GPR leaf syscall dispatch before spilling 512 bytes of q0..q31.
+    mov x0,  x17                        // arg0: ThreadHost* th
+    add x1,  x17, #TH_FAST_UC           // arg1: ucontext_t* uc
+    bl  idroid_leaf_svc_dispatch
+    cbnz w0, .Lfast_svc_restore_gpr     // handled without touching any SIMD/FP register
+
+    // Preserve guest SIMD/FP q0..q31 (outside sigaltstack) for general trap dispatch.
+    mov x17, sp
+    and x17, x17, #~(0x40000 - 1)       // x17 = ThreadHost* th
     add x1,  x17, #TH_FAST_Q
     stp q0,  q1,  [x1, #0*32]
     stp q2,  q3,  [x1, #1*32]
@@ -120,15 +137,6 @@ idroid_fast_svc_entry:
     stp q28, q29, [x1, #14*32]
     stp q30, q31, [x1, #15*32]
 
-    // Switch to host stack (strictly inside [th + 8KiB, th + 256KiB) so current_thread()
-    // and sigaltstack both recognize it), host shadow call stack (x18), and bionic TLS.
-    add x0,  x17, #0x40, lsl #12        // th + 0x40000
-    sub sp,  x0,  #32                   // th + 0x3ffe0 (16-byte aligned)
-    mov x29, #0
-    ldr x18, [x17, #TH_X18]
-    ldr x0,  [x17, #TH_TPIDR]
-    msr tpidr_el0, x0
-
     mov x0,  x17                        // arg0: ThreadHost* th
     add x1,  x17, #TH_FAST_UC           // arg1: ucontext_t* uc
     bl  idroid_fast_svc_dispatch
@@ -136,8 +144,6 @@ idroid_fast_svc_entry:
     // Back from dispatch (works across fork and workqueue restart()).
     mov x17, sp
     and x17, x17, #~(0x40000 - 1)       // x17 = ThreadHost* th
-    msr tpidr_el0, x17                  // restore guest TPIDR_EL0 = th
-
     add x1,  x17, #TH_FAST_Q
     ldp q0,  q1,  [x1, #0*32]
     ldp q2,  q3,  [x1, #1*32]
@@ -155,6 +161,11 @@ idroid_fast_svc_entry:
     ldp q26, q27, [x1, #13*32]
     ldp q28, q29, [x1, #14*32]
     ldp q30, q31, [x1, #15*32]
+
+.Lfast_svc_restore_gpr:
+    mov x17, sp
+    and x17, x17, #~(0x40000 - 1)       // x17 = ThreadHost* th
+    msr tpidr_el0, x17                  // restore guest TPIDR_EL0 = th
 
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext (below sigaltstack)
     ldr x0,  [x16, #MC_PSTATE]

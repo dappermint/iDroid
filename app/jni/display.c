@@ -13,7 +13,6 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <jni.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -79,9 +78,30 @@ static void set_rate(ASurfaceTransaction* t) {
   g_rate_set = g_rate;
 }
 
-static void send_released(int fd, uint32_t seq) {
-  struct DisplayPacket p = {kDisplayReleased, seq, 0, 0, 0};
-  send(fd, &p, sizeof p, MSG_NOSIGNAL);
+static void send_released(int fd, uint32_t seq, int release_fence) {
+  struct DisplayPacket p = {kDisplayReleased, seq, release_fence >= 0 ? 1u : 0u, 0, 0};
+  struct iovec iov = {&p, sizeof p};
+  struct msghdr msg = {0};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  union {
+    struct cmsghdr align;
+    char buf[CMSG_SPACE(sizeof(int))];
+  } control;
+  if (release_fence >= 0) {
+    memset(control.buf, 0, sizeof control.buf);
+    msg.msg_control = control.buf;
+    msg.msg_controllen = sizeof control.buf;
+    struct cmsghdr* cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &release_fence, sizeof(int));
+  }
+  ssize_t n;
+  do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+  while (n < 0 && errno == EINTR);
+  if (release_fence >= 0) close(release_fence);
 }
 
 static void send_showing(void) {  // g_lock held
@@ -90,8 +110,8 @@ static void send_showing(void) {  // g_lock held
   send(g_client, &p, sizeof p, MSG_NOSIGNAL);
 }
 
-// A transaction's end: the frame it replaced is off the screen once its release fence
-// signals. The context is the frame replaced.
+// A transaction's end: forward the previous frame's release fence to the host via SCM_RIGHTS
+// without blocking SurfaceFlinger's callback thread. The context is the frame replaced.
 struct Shown {
   uint32_t generation;
   uint32_t replaced_seq;
@@ -102,16 +122,14 @@ struct Shown {
 static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   struct Shown* shown = context;
   int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
-  if (fence >= 0) {
-    struct pollfd p = {fence, POLLIN, 0};
-    poll(&p, 1, 1000);
-    close(fence);
-  }
   pthread_mutex_lock(&g_lock);
-  if (shown->replaced && shown->generation == g_generation && g_client >= 0)
-    send_released(g_client, shown->replaced_seq);
+  if (shown->replaced && shown->generation == g_generation && g_client >= 0) {
+    send_released(g_client, shown->replaced_seq, fence);
+    fence = -1;
+  }
   layer_drop(shown->layer);
   pthread_mutex_unlock(&g_lock);
+  if (fence >= 0) close(fence);
   free(shown);
 }
 
@@ -127,7 +145,7 @@ static void set_shown(ASurfaceTransaction* t) {
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq) {
   if (!g_layer) {
     if (fence >= 0) close(fence);
-    if (buffer && g_client >= 0) send_released(g_client, seq);
+    if (buffer && g_client >= 0) send_released(g_client, seq, -1);
     return;
   }
   ASurfaceTransaction* t = ASurfaceTransaction_create();
@@ -218,7 +236,7 @@ static void serve(int fd) {
         apply(b->buffer, b->width, b->height, fence, p.c);
       } else {
         if (fence >= 0) close(fence);
-        send_released(fd, p.c);
+        send_released(fd, p.c, -1);
       }
       pthread_mutex_unlock(&g_lock);
     } else {
@@ -278,7 +296,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
   }
   g_rate_set = 0;  // a new layer has no rate yet
   // The frame that was on the old layer went with it.
-  if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq);
+  if (g_on_screen && g_client >= 0) send_released(g_client, g_on_screen_seq, -1);
   g_on_screen = 0;
   send_showing();
   if (!g_started) {
