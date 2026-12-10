@@ -111,15 +111,11 @@ func install(args []string) error {
 	}
 
 	step("registry")
-	reg := filepath.Join(*root, "System/Library/Caches/idroid/registry.bin")
-	if err := os.MkdirAll(filepath.Dir(reg), 0o755); err != nil {
-		return err
-	}
 	treePath := img(deviceTree)
 	if *local {
 		treePath += ".local"
 	}
-	if err := makeRegistry(treePath, reg); err != nil {
+	if err := installRegistry(*root, treePath); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
 

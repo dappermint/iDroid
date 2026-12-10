@@ -29,12 +29,13 @@ same thing as adb's shell user, for development.
 | Path | What |
 | --- | --- |
 | `gpu/patches/` | this tree's changes to the two upstream sources, each against one commit: `reims-vgpu.patch` (the library's Android port, its Android window, the bundle's iOS changes) and `metal2vulkan.patch` (Adreno workarounds). `android-as-linux.py` is the mechanical first step of the port, kept for a move to a newer commit (the patch holds its result) |
-| `gpu/host/` | `gpu-host` |
+| `gpu/host/` | `gpu-host`, and `vulkan_shim.c`, the Vulkan loader of a host given `--driver` (Turnip through libadrenotools, [docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)) |
 | `gpu/bundle/compat/` | what the iOS SDK lacks for the bundle's build: a few headers, and the link stub of the private IOGPU framework |
 | `gpu/record/` | `record-device.c` writes what a driver reads of a device before it opens a context; `adreno840.igdv` is that record of an Adreno 840 (ikernel `--gpu-record FILE` answers the bundle from it with no host: a device object and nothing drawn) |
 | `gpu/tests/` | tests run on the device |
 | `gpu/perf/` | frame rate measurement |
 | `gpu/env.sh` | paths and the NDK's compilers, sourced by all of these |
+| `docs/gpu/` | GPU engineering notes, root-cause investigations, and driver workaround references |
 | `scripts/gpu-sources.sh`, `build-gpu.sh`, `boot-gpu.sh`, `test-gpu.sh`, `panel.sh` | below |
 
 The sources themselves are not in this repository: `scripts/gpu-sources.sh` clones them
@@ -44,7 +45,8 @@ Work on them there; `scripts/gpu-sources.sh save` writes the changes back to
 
 ## Requirements
 
-Besides what the top-level README lists:
+Besides the device and build requirements ([README.md](../README.md),
+[docs/building.md](../docs/building.md)):
 
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
   features as it starts). Tested on one phone: Adreno 840 (Qualcomm's driver, Vulkan
@@ -67,6 +69,18 @@ the app, puts the bundle into the root, and boots iOS with the options
 `scripts/boot-gpu.sh` gives it (`app/src/.../Gpu.java`). No adb, no other user, nothing
 outside the app's sandbox; the frames reach the app's window through the same relay,
 which here only connects.
+
+Where the device's own driver is below the floor and the package carries Turnip
+(`scripts/build-gpu.sh driver`: Mesa's driver for the Adreno 6xx and 7xx, libadrenotools'
+hooks and `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), the host
+is started again with `--driver` on the package's library directory, and Turnip draws:
+the Adreno 740's case ([docs/gpu/adreno-740-turnip.md](../docs/gpu/adreno-740-turnip.md)).
+`files/gpu-driver` keeps which driver the last host took a device with, tried first at
+the next boot while the package and the system are the same (an update of either tries the
+device's own driver first again). The `driver` part needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere,
+with `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
+built into it).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the app boots iOS on the CPU as before. An empty file `no-gpu` in the
@@ -126,18 +140,26 @@ the colour it draws into (`[[color(n)]]`), checked pixel by pixel against what M
 leaves. Its arguments shape the pass after the one Core Animation composites in:
 
 ```sh
-# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [OVERLAP [PLAIN [MIXED]]]]]]]]]]
-scripts/test-gpu.sh /usr/local/bin/metalfetch 512 512 115 4 2        # the plain shape
-scripts/test-gpu.sh /usr/local/bin/metalfetch 1170 2532 80 10 2 0 1 1  # three attachments, over a surface
+# metalfetch [WIDTH HEIGHT [FORMAT [CELLS [ROUNDS [HEAP [THREE [SURFACE [SHORT [OVERLAP [PLAIN [MIXED [NOSEED [BLEND [READ0 [TILES [DRAWS]]]]]]]]]]]]]]]]
+scripts/test-gpu.sh /usr/local/bin/metalfetch 512 512 115 4 2                                  # the plain shape
+scripts/test-gpu.sh /usr/local/bin/metalfetch 1170 2532 80 10 2 0 1 1                          # three attachments, over a surface
+scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 4 0 1 1 0 0 1 0 1                   # NOSEED: unloaded scratch reads
+scripts/test-gpu.sh /usr/local/bin/metalfetch 256 256 80 4 3 0 1 1 0 0 1 0 1 0 1 4             # READ0 + TILES: overlapping primitives
+scripts/test-gpu.sh /usr/local/bin/metalfetch 1168 2528 80 1 2 0 1 1 0 0 1 0 1 0 1 0 30        # DRAWS: long pass over colour 0
 ```
 
 `THREE` gives the pass three colour attachments as Core Animation's have (the stored one,
 then `RGBA16Float` and `R32Float` neither loaded nor stored), `SURFACE` renders into an
-IOSurface's texture, `HEAP` puts the target in a heap, `OVERLAP` makes each reading draw
-two triangles over each other (Metal orders them in primitive order), `PLAIN` makes the
-two scratch attachments Private rather than Memoryless, and `MIXED` puts draws that write
-colour 0 alone between the reading ones. Every combination run on the Adreno 840 passed
-with 0 wrong pixels, so the test does not yet reproduce the garbage below.
+IOSurface's texture, `HEAP` puts the target in a heap, `SHORT` attaches only the first two
+colours while the shader reads all three, `OVERLAP` makes each reading draw two triangles
+over each other (Metal orders them in primitive order), `PLAIN` makes the two scratch
+attachments Private rather than Memoryless, `MIXED` puts draws that write colour 0 alone
+between the reading ones, `NOSEED` omits the seeding draw so the first fetch reads an
+unloaded attachment, `BLEND` enables colour blending alongside in-place reads, `READ0`
+reads and carries colour 0 across rounds with `MTLLoadActionLoad`, `TILES` draws each
+reading step as `K` overlapping passes of 8×8-pixel tiles in a single draw, and `DRAWS`
+sets the number of reading draws per cell. Every combination passes with 0 wrong pixels on
+the Adreno 840 with the in-place attachment-read fixes below.
 
 ## Measuring frame rates
 
@@ -189,8 +211,9 @@ one per line, which replaces the host's `-v` for that boot.
   `host.log`. `-USR2`: every thread's frames; one at a time (sampled every 130 ms, it
   ended the host once). The app's host: `adb shell run-as dev.idroid.panel sh -c 'kill
   -USR1 $(pidof libgpuhost.so)'`, into `files/gpu-host.log`.
-- `adb shell kill -30 PID`: a guest process's threads, into `boot.log` (the top-level
-  README); the app's, as the app's user, into `files/ikernel.log`.
+- `adb shell kill -30 PID`: a guest process's threads, into `boot.log`
+  ([docs/development.md](../docs/development.md)); the app's, as the app's user, into
+  `files/ikernel.log`.
 - `HOST_ENV='REIMS_VGPU_LOG=warn,reims_vgpu::trip=debug'`: the library's own times for
   each stage of a command buffer (it costs frame rate).
 - `ikernel --log frames`: besides the swaps, the calls made to the host a second, with
@@ -211,6 +234,23 @@ one per line, which replaces the host's `-v` for that boot.
 - Where a boot ends at a lock screen: `scripts/panel.sh wake sleep 1.5 swipe 0.5 0.995
   0.5 0.35 0.2` unlocks.
 
+## In-place attachment reads (`metal2vulkan.patch`)
+
+On GPUs without `VK_EXT_attachment_feedback_loop_layout` (such as the Adreno 840),
+`metal2vulkan` lowers Metal's framebuffer fetch (`[[color(n)]]`) to Vulkan's own-inputs
+`VkRenderPass` (`subpassLoad` in `GENERAL` layout). Clean output on Core Animation's
+compositor (0 differing pixels on App Library against the copy-form reference, down from
+~73,662) relies on four fixes in `gpu/patches/metal2vulkan.patch`: clearing `DontCare`
+colour loads to zero, enabling `VK_EXT_rasterization_order_attachment_access`, emitting an
+explicit load-to-first-read `BY_REGION` barrier, and using a two-subpass own-inputs
+`VkRenderPass` for single-sample passes with ≥ 2 colour attachments to avoid an Adreno 840
+FlexRender direct-mode vs. GMEM split bug (which also affects
+`VK_KHR_dynamic_rendering_local_read`).
+
+See [docs/gpu/in-place-attachment-reads.md](../docs/gpu/in-place-attachment-reads.md) for
+the full root-cause breakdown, standalone Vulkan reproducer table, compatibility
+invariants, and performance analysis.
+
 ## What does not work yet
 
 - In the app: tried on one phone, with a Data volume that had booted before. The first
@@ -218,48 +258,12 @@ one per line, which replaces the host's `-v` for that boot.
   have not been run.
 - `cameracaptured` gets no GPU, Core Animation's precompiled pipelines and compressed
   images are off, SwiftUI's RenderBox draws on the CPU (`scripts/boot-gpu.sh` says why:
-  an Adreno shader compiler crash, and reads of the attachment being drawn into, whose
-  form on this phone is the one the garbage above comes from).
+  an Adreno shader compiler crash, and shaders that read the attachment they draw into;
+  RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
   threadgroup memory and barriers). Its blurs are switched to render passes for that; the
   backdrop's capture and the variable blur still run as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
-- **Garbage where a shader reads the attachment it draws into.** The Today View's widget
-  corners show coloured speckle and the App Library's folders noise behind them; software
-  rendering has neither. Both come from one path, found by turning parts of it off one at
-  a time and comparing the App Library against a known-clean picture of the same scene
-  (pixels that differ over the pods' area; the scene repeats exactly, so two clean boots
-  differ in 0 pixels):
-
-  | What was changed | Pixels differing |
-  | --- | --- |
-  | nothing (as it ships) | 73662 |
-  | heap textures zeroed as they are made | 73790 |
-  | `VK_EXT_rasterization_order_attachment_access` enabled (the device has it) | 73403 |
-  | every unwritten input-attachment binding filled | 84351 |
-  | IOSurfaces copied rather than used in place (`--surface-ram 0`) | 19899 |
-  | attachments a draw may read loaded rather than left alone | 18030 |
-  | Memoryless attachments cleared to zero on load | 9924 |
-  | attachments the pass does not load cleared | 5911, 9846 (two boots) |
-  | **`[[color(n)]]` reads taken through the copy form** | **0** |
-  | every attachment read taken through the copy form | 0 |
-
-  So the garbage is in the `[[color(n)]]` read through Vulkan's input attachment, not in
-  the texture-slot read beside it (turning *that* off leaves 223825, since more reads then
-  go through copies), and not in what the attachments hold before the pass: clearing them
-  removes most of the garbage but what is left still differs from boot to boot.
-  `metal2vulkan` takes this path on a device without
-  `VK_EXT_attachment_feedback_loop_layout`, which this phone lacks.
-
-  Reading every `[[color(n)]]` through the copy form instead costs no frame rate that the
-  measurements separate: flinging the Home Screen gave 57 and 79 frames a second with the
-  path on and 68 and 43 with it off, four boots interleaved, while taking *every*
-  attachment read through the copy form gave 42 to 49 against 60 to 66. What is left is to
-  find why the read itself is wrong — both paths end in the same `OpImageRead` of the
-  input attachment, so the fault is likely in how the draws are ordered or in the
-  descriptor, not in the read — and to fix it in a form that can ship: the switches used
-  here are `M2V_DIAG_*` environment variables in a working copy, which metal2vulkan's
-  rules do not allow on a product path.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
 - In `gpu-host`: surface seeds and refills, dormant blocks and the copying form of the
@@ -283,3 +287,8 @@ reims-vgpu and metal2vulkan are their authors', each under the GNU GPL version 2
 or the GNU LGPL version 3 or later, at the user's choice. The patches here are changes to
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
+
+Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
+under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
+them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+(`build/gpu/driver/LICENSES.txt`).

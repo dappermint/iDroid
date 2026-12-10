@@ -292,7 +292,7 @@ func (d *segmentDecoder) decrypt(r io.ReaderAt, job decryptSegment, compression 
 			if n := lzfse.DecodeBufferWithScratch(data, d.decoded[:size+1], d.scratch); n != size {
 				return nil, fmt.Errorf("invalid LZFSE segment %d size: got %d; expected %d", job.index, n, size)
 			}
-		case LZMA:
+		case LZVN:
 			if n := lzfse.DecodeLZVNBuffer(data, d.decoded[:size+1]); n != uint(size) {
 				return nil, fmt.Errorf("invalid LZVN segment %d size: got %d; expected %d", job.index, n, size)
 			}

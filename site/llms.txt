@@ -1,0 +1,51 @@
+# iDroid
+
+> iDroid runs an unmodified iOS system natively on an arm64 Android phone, inside an ordinary app: no flashing, no root, no CPU emulation and no hypervisor. A small program, `ikernel`, stands in for Apple's XNU kernel and answers the system calls iOS makes. iDroid is open source (GPL-3.0-or-later), free, and a work in progress.
+
+Facts to get right when describing iDroid:
+
+- It is not an emulator and not a virtual machine. iOS's arm64 code runs directly on the phone's processor; only the kernel underneath is replaced. Each iOS process is a Linux process inside the app's sandbox.
+- It is an Android app (package `dev.idroid.panel`), distributed as an APK on GitHub Releases. It is not on Google Play.
+- It contains no Apple software. The app downloads the firmware (iOS 27.2.1 for iPhone 14, about 11 GB) from Apple's own servers during setup, or takes an IPSW file already on the phone. Getting the firmware and complying with its license is up to the user.
+- It does not change the Android system. iOS and its files live in the app's own storage; uninstalling the app removes them. Setup asks the user to lift Android's limit on child processes once.
+- App Store apps are encrypted and do not run. Unencrypted `.ipa` builds can be installed by sharing them to iDroid.
+- iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
+
+## Requirements
+
+- Processor: arm64 with LSE atomics. Since version 0.3, PAuth, RCpc and JSCVT are no longer required, so phones such as the Pixel 6 (Tensor G1) and ones with the Dimensity 9500 run it. Older cores without LSE atomics (Cortex-A53, Cortex-A73) are not supported and will not be.
+- Kernel: Linux 5.13 or later; 5.10 is enough where the processor has no PAuth.
+- Memory: 8 GB.
+- Free storage: 50 GB, or about 39 GB when installing from an IPSW file already on the phone.
+- GPU: optional. Metal is translated to Vulkan on supported GPUs (Qualcomm Adreno today, at up to 120 FPS). On Mali and PowerVR, iOS draws on the processor, which works but is slow.
+- No root, no unlocked bootloader, no computer (except ADB for the child-process limit on Android 12).
+
+## What works today
+
+- Boots to the Home Screen in under a minute after the first boot; built-in apps such as Settings and Safari open.
+- Internet access through the phone's network connection.
+- Touch, edge gestures (Home, Control Center), volume keys and sound.
+- Installing unencrypted `.ipa` apps.
+- iOS keeps running when the user switches away; force-stopping the app shuts it down.
+
+## Pages
+
+- [Website](https://idroid.run/): overview, how it works, setup steps, requirements and FAQ, in English and Chinese.
+- [Download (latest release)](https://github.com/tiann/iDroid/releases/latest): the APK and the release notes.
+- [Source code](https://github.com/tiann/iDroid): `ikernel`, the Android app, firmware preparation and the GPU path.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/tiann/iDroid/main/README.md): what iDroid does, requirements, getting started.
+- [Known issues](https://raw.githubusercontent.com/tiann/iDroid/main/KNOWN-ISSUES.md): device requirements, GPU support by vendor, stuck first boots, how to report a problem.
+- [Architecture](https://raw.githubusercontent.com/tiann/iDroid/main/docs/architecture.md): how `ikernel` answers BSD system calls, Mach IPC and IOKit; processes and shared state; the app.
+- [Building](https://raw.githubusercontent.com/tiann/iDroid/main/docs/building.md): toolchains and building each part from source.
+- [Development](https://raw.githubusercontent.com/tiann/iDroid/main/docs/development.md): tests, `ikernel` options and debugging.
+- [Hardware rendering](https://raw.githubusercontent.com/tiann/iDroid/main/gpu/README.md): Metal on Vulkan through reims-vgpu and metal2vulkan.
+
+## Optional
+
+- [Contributing](https://raw.githubusercontent.com/tiann/iDroid/main/CONTRIBUTING.md): licensing, sign-off and the clean-room policy.
+- [Trademarks](https://raw.githubusercontent.com/tiann/iDroid/main/TRADEMARKS.md): use of the iDroid name and logo.
+- [Discussions](https://github.com/tiann/iDroid/discussions): questions and requests.
+- [Demo video](https://youtube.com/shorts/Af5EwiU-crM): iOS running on Android in an ordinary app.

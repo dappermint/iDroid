@@ -32,7 +32,6 @@ public final class MainActivity extends Activity {
 
     private PanelLink link;
     private AudioLink sound;
-    private NetLink net;
     private HardwareLink hardware;
     private CameraLink camera;
     private PanelView panel;
@@ -48,6 +47,7 @@ public final class MainActivity extends Activity {
             finish();
             return;
         }
+        BatteryLink.start(this);  // the phone's battery, for the iOS running here
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // The whole screen, under the system bars (hidden, onWindowFocusChanged) and around
         // a camera cutout, as the phone's own panel goes around its.
@@ -211,8 +211,6 @@ public final class MainActivity extends Activity {
         super.onStart();
         final android.content.Context app = getApplicationContext();
         HostSocket.setTcpFallback(new java.io.File(Kernel.home(app), "tcp-hostlink").exists());
-        net = new NetLink(this);
-        net.start();
         new Thread(() -> {  // (it looks for a running system over the host link first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
@@ -238,7 +236,6 @@ public final class MainActivity extends Activity {
         if (camera != null) camera.stop();
         if (hardware != null) hardware.stop();
         if (sound != null) sound.stop();
-        if (net != null) net.stop();
         if (link != null) link.stop();
         if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel);

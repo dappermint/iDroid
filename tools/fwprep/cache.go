@@ -149,8 +149,12 @@ func rewriteTpidrro(b []byte, m mapping) int {
 // host. XPACD becomes a NOP too: the data pointers it strips were never signed (a canonical
 // user address has nothing where the signature would be), and dyld4 strips one in each
 // step of its loader lists (AuthenticatedValue). PACGA (a keyed hash: there is no plain
-// form), XPACI, LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside
-// the cache (dyld itself, the programs).
+// form), LDRAA whose offset no LDR takes and FJCVTZS are left; so is code outside the
+// cache (dyld itself, the programs).
+// Two more are rewritten only for a host without PAuth (Options.NoPauth), where each is a
+// trap and ikernel does in software exactly what the plain form does; a host with PAuth
+// runs them as they are. XPACI becomes a NOP: the compiler strips a code pointer to check
+// it before a tail call. And the stubs between the images lose their BRAA (rewriteStubs).
 // LDAPR (RCpc, Armv8.3) becomes LDAR, whose ordering is stronger, only for a host without
 // RCpc (Options.Ldar): on one that has it LDAR would be the slower. The cache has some
 // 166,000 of them.
@@ -176,6 +180,9 @@ const (
 	pacAutZero     = 0xDAC12000 // PACIZA..AUTDZB Xd (Rn = 31)
 	xpacdMask      = 0xFFFFFFE0
 	xpacd          = 0xDAC147E0 // XPACD Xd
+	xpaci          = 0xDAC143E0 // XPACI Xd
+	stubLoad       = 0xF9400230 // LDR X16, [X17]
+	stubBranch     = 0xD71F0A11 // BRAA X16, X17
 	ldraaMask      = 0xFF200400
 	ldraa          = 0xF8200400 // LDRAA/LDRAB Xt, [Xn, #imm]{!}
 	ldrUnsignedOff = 0xF9400000 // LDR Xt, [Xn, #imm12*8]
@@ -228,15 +235,33 @@ func plainPauth(w uint32) uint32 {
 // __TEXT and fails on any change to it (launchd then stops the boot).
 var codeKeep = map[string]bool{"/usr/lib/system/libcorecrypto.dylib": true}
 
-// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
-// the executable mapping m (an image's __TEXT, header first, is in one mapping).
-func rewriteCode(b []byte, m mapping, o Options) int {
+// rewriteStubs rewrites the stubs of an executable mapping that holds no image. A call
+// from one image to another goes through a stub, which loads the target from the caller's
+// __auth_got and ends in BRAA X16, X17; the cache moves the stubs out of the images into
+// mappings of their own, with no Mach-O header and so no section to tell code from data.
+// Only the stub's last two instructions together are matched (64 fixed bits).
+func rewriteStubs(b []byte, m mapping) int {
 	n := 0
+	for off, end := m.foff, m.foff+m.size; off+8 <= end; off += 4 {
+		if le.Uint32(b[off:]) == stubLoad && le.Uint32(b[off+4:]) == stubBranch {
+			le.PutUint32(b[off+4:], plainPauth(stubBranch))
+			n++
+		}
+	}
+	return n
+}
+
+// rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
+// the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
+// a host without PAuth the stubs of a mapping without any.
+func rewriteCode(b []byte, m mapping, o Options) int {
+	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) != machMagic64 || le.Uint32(b[h+4:]) != cpuTypeArm64 {
 			continue
 		}
+		images++
 		ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 		if cmdsEnd > end {
 			continue
@@ -269,6 +294,9 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 				for off := from; off+4 <= from+ssize; off += 4 {
 					w := le.Uint32(b[off:])
 					p := plainPauth(w)
+					if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
+						p = insnNop
+					}
 					if p == 0 && o.Ldar {
 						p = plainLdapr(w)
 					}
@@ -279,6 +307,9 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 				}
 			}
 		}
+	}
+	if images == 0 && o.NoPauth {
+		n += rewriteStubs(b, m)
 	}
 	return n
 }
@@ -334,19 +365,27 @@ func applyCodePatches(b []byte) (int, error) {
 
 // Options are the host-dependent parts of the preparation.
 type Options struct {
-	Ldar bool // LDAPR to LDAR: for a host without RCpc
+	Ldar    bool // LDAPR to LDAR: for a host without RCpc
+	NoPauth bool // XPACI to NOP, the stubs' BRAA to BR: for a host without PAuth
 }
 
 // HostOptions are the options for the machine fwprep runs on (the phone, when the app
 // installs the firmware). Elsewhere (a Mac preparing a cache for a device) they are the
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
-	return Options{Ldar: runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC)}
+	// The phone's build is GOOS=android, which "linux" does not match: NoPauth looks for
+	// both. Ldar is left as it was, so that this changes nothing on a phone with PAuth.
+	linux := runtime.GOOS == "linux" || runtime.GOOS == "android"
+	return Options{
+		Ldar:    runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && !hostHWCap(hwcapLRCPC),
+		NoPauth: linux && runtime.GOARCH == "arm64" && !hostHWCap(hwcapPACA),
+	}
 }
 
 const (
 	atHWCap    = 16
 	hwcapLRCPC = 1 << 15
+	hwcapPACA  = 1 << 30
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -519,6 +558,7 @@ func cacheCmd(args []string) error {
 	patchOnly := fl.Bool("patch-only", false, "only the code patches, in a prepared DIR")
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
+	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()

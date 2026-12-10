@@ -32,24 +32,20 @@
 // driver in the guest (guest/audio) writes what the audio server mixes for the built-in
 // speaker to /dev/idroid-audio: 16 bytes that say what the samples are (u32 'IDAU', u32
 // sample rate, u32 channels, u32 bits per sample), then interleaved PCM, one write per IO
-// cycle while there is sound. The process that opens the device (audiomxd) serves the socket:
-// a client gets the 16 bytes, then the samples as they are played. One that does not keep up
-// loses whole cycles, never part of one.
+// cycle while there is sound.
 //
 // Channel map (abstract @PREFIX.<suffix> with --panel-socket, or 127.0.0.1:(g_port + offset)):
 //   +0  panel  - panel display, touch, and hardware buttons
 //   +1  audio  - speaker output (/dev/idroid-audio)
-//   +2  reserved for network bridge (NetLink)
 //   +3  mic    - microphone input (/dev/idroid-audio-in): server sends u32 'IDMI', rate, channels,
 //                bits (16 bytes); host streams 16-bit PCM while the guest holds the device open.
-//   +4  hw     - hardware bridge (battery & motion sensors): host sends 20-byte packets:
-//                  battery: u32 'IDBT', u32 level (0..100), u32 flags, u32 voltage_mv, s32 temp_cC
-//                  sensor:  u32 'IDSN', u32 kind (1 accel, 2 gyro, 3 orient), f32 x, f32 y, f32 z
-//                state is mirrored into a process-shared mapping in path::shm_dir()/idroid-hw so
-//                every guest process (powerd, SpringBoard, backboardd, locationd) reads live values.
+//   +4  hw     - hardware bridge (motion sensors, orientation): host sends 20-byte 'IDSN' packets;
+//                state is mirrored into a process-shared mapping in path::shm_dir()/idroid-hw.
 //   +5  camera - camera bridge (/dev/idroid-camera): guest writes 16-byte 'IDCC' control commands
-//                (cmd, camera_id, width<<16|height); host streams 32-byte 'IDCM' headers followed
-//                by contiguous NV12 frames while the guest holds the device open.
+//                (cmd, camera_id, width<<16|height); host streams 32-byte 'IDCM' headers + NV12.
+//
+// The battery's fuel gauge uses a Unix socket in the Android app's private directory
+// (--battery-socket, served by serve_battery -> kernel/battery.h).
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -113,33 +109,12 @@ std::atomic<uint32_t>* sensor_seq_word();
 // Returns the number of samples copied into out.
 uint32_t sensor_read(uint32_t* cursor, SensorSample* out, uint32_t max_count);
 
-// Process-shared snapshot of host network state (from NetLink's .netlink-state or
-// Linux getifaddrs), cached in the shared hardware mapping so at most one process
-// refreshes every 2 seconds across all guest processes.
-struct NetState {
-  int64_t updated_sec;     // CLOCK_MONOTONIC seconds (> 0 when populated)
-  uint16_t dns_port;       // NetLink local DNS port (0 if NetLink not running)
-  uint8_t ipv6_dns;        // non-zero if NetLink listens on [::1]:dns_port
-  uint8_t has_ipv6;        // non-zero if a global IPv6 address is present
-  uint32_t ipv4;           // network byte order
-  uint32_t mask;           // network byte order
-  uint32_t bcast;          // network byte order
-  uint32_t gw;             // network byte order
-  uint32_t mtu;
-  uint32_t host_lo_idx;
-  uint32_t host_en0_idx;
-  uint8_t ipv6[16];
-  uint8_t mac[6];
-  char host_iface[32];
-};
-
-// Lock-free seqlock read of the process-shared NetState cache.
-bool net_state_read(NetState* out);
-// Returns cached NetState from shared memory if fresh (< max_age_sec); otherwise takes a
-// process-shared refresh lock, re-checks freshness, invokes refresh(now_sec, out) once, and
-// publishes to shared memory. Returns false only if shared memory is unavailable.
-bool net_state_get_or_refresh(int64_t now_sec, int64_t max_age_sec,
-                              void (*refresh)(int64_t now_sec, NetState* out), NetState* out);
+// Serves the battery link from the first process, which lives as long as the system: the
+// gauge has its first reading before the processes that read it start. Readings go to
+// kernel/battery.h.
+bool serve_battery(const char* path);
+void battery_before_fork();
+void battery_after_fork(bool child);
 
 // The panel is switched on or off (it starts on).
 void power(bool on);

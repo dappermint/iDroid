@@ -242,29 +242,37 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
 
 }  // namespace
 
-void parse(Request& rq) {
+bool parse(Request& rq) {
+  if (rq.size < 24) return false;
   const uint8_t* p = rq.body;
+  const uint8_t* end = p + (rq.size - 24);
   if (rq.bits & MACH_MSGH_BITS_COMPLEX) {
+    if (end - p < 4) return false;
     uint32_t count;
     memcpy(&count, p, 4);
     p += 4;
-    for (uint32_t i = 0; i < count && i < 64; ++i) {
+    if (count > 64) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (end - p < 12) return false;
       uint8_t type = p[11];
       if (type == 0 /*port*/) {
         if (rq.nports < 8) memcpy(&rq.ports[rq.nports++], p, 4);
         p += 12;
       } else {
+        if (end - p < 16) return false;
         p += 16;  // OOL, OOL ports, guarded port
       }
     }
   }
-  rq.data = p + 8;  // NDR record
+  rq.data = end - p >= 8 ? p + 8 : end;  // Skip NDR when the request has inline data.
+  rq.data_size = static_cast<uint32_t>(end - rq.data);
+  return true;
 }
 
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
-               uint32_t* out_size) {
+               uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
   uint32_t& n = *out_size;
   int32_t buf[128];
@@ -351,12 +359,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_semaphore_destroy:
       // (task) semaphore: a port descriptor
-      n = r.simple(rq.nports ? static_cast<int>(threads::semaphore_destroy(rq.ports[0])) : KERN_INVALID_ARGUMENT);
+      n = r.simple(rq.nports ? static_cast<int>(ipc::semaphore_destroy(rq.ports[0])) : KERN_INVALID_ARGUMENT);
       return 0;
     case gen::MIG_semaphore_create: {
       // policy, value
       // The new right is the caller's only one: hand it over (MOVE_SEND).
-      uint32_t name = threads::semaphore_create(arg<int32_t>(rq, 4)), disp = MACH_MSG_TYPE_MOVE_SEND;
+      int32_t value = arg<int32_t>(rq, 4);
+      if (value < 0) {
+        n = r.simple(18 /*KERN_INVALID_VALUE*/);
+        return 0;
+      }
+      uint32_t name = ipc::semaphore_create(value), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -452,6 +465,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
   if (rq.id >= 2800 && rq.id < 2900) {
     ReplySpec sp;
     if (iokit::serve(kind, rq, sp)) {
+      *reply_notifier = sp.reply_notifier;
       n = r.spec(sp);
       return 0;
     }
@@ -585,6 +599,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int kr = memobj::vm_copy(src, size, dst);
       n = r.simple(kr);
+      return 0;
+    }
+    case gen::MIG_mach_port_get_refs: {
+      if (kind != Kobj::kTask) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t refs = 0;
+      int kr = ipc::port_get_refs(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0),
+                                  arg<uint32_t>(rq, 4), &refs);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &refs, sizeof refs);
       return 0;
     }
     case gen::MIG_mach_port_extract_right: {

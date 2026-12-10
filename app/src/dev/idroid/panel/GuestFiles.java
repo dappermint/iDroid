@@ -21,10 +21,9 @@ import java.util.zip.ZipFile;
  * This project's own files for iOS's side that the package carries as assets and puts into
  * the root at every boot, so that they are always of the package's build: the speaker's
  * driver (guest/audio, scripts/build-audio.sh), which scripts/install-audio.sh puts there
- * from a computer, the camera extension (guest/camera, scripts/build-camera.sh), and the
- * app installer's daemon (guest/installer, scripts/build-installer.sh;
- * scripts/install-installer.sh), with its launchd job; and the managed preference for an
- * 8-bit framebuffer, in a Data volume made without it.
+ * from a computer, the camera extension and MediaCapture plugin (guest/camera,
+ * scripts/build-camera.sh), and the installer and DNS daemons with their launchd jobs.
+ * The app also installs the managed preference for an 8-bit framebuffer.
  */
 final class GuestFiles {
     private static final String TAG = "iDroid";
@@ -34,9 +33,37 @@ final class GuestFiles {
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"), root);
         boolean hasCamera = copy(c, "assets/camera/iDroidCamera.appex/", new File(root, "Library/SystemExtensions/iDroidCamera.appex"), root) > 0;
-        boolean hasInstaller = copy(c, "assets/installer/", new File(root, "usr/libexec"), root) > 0;
-        if (hasInstaller || hasCamera) ensureOwnJobs(c, root, hasInstaller, hasCamera);
+        copy(c, "assets/camera/MediaCapture/", new File(root, "System/Library/MediaCapture"), root);
+        boolean hasDaemons = copy(c, "assets/daemons/", new File(root, "usr/libexec"), root) > 0;
+        if (hasDaemons || hasCamera) daemonJobs(c, root, hasDaemons, hasCamera);
         shallowFramebuffer(root);
+        registry(c, root);
+    }
+
+    /**
+     * The IOKit registry of this build's fwprep: `fwprep registry -root` makes it again when an
+     * older one made it, from the device tree the root keeps, or, in a root installed before
+     * it kept one, from the download's or by updating the existing registry in place.
+     */
+    private static void registry(Context c, File root) {
+        File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
+        if (!fwprep.exists()) return;
+        File tree = new File(FirmwareDownload.dir(c), "DeviceTree.d27ap.im4p");
+        java.util.List<String> cmd = new java.util.ArrayList<>(
+                Arrays.asList(fwprep.getPath(), "registry", "-root", root.getPath()));
+        if (tree.exists()) cmd.add(tree.getPath());
+        try {
+            Process p = new ProcessBuilder(cmd)
+                    .redirectErrorStream(true)
+                    .redirectOutput(new File(root.getParentFile(), "fwprep-registry.log"))
+                    .start();
+            if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
+            else if (p.exitValue() != 0) Log.w(TAG, "fwprep registry failed (files/fwprep-registry.log)");
+        } catch (IOException e) {
+            Log.w(TAG, "cannot make the registry again", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     /**
@@ -68,21 +95,20 @@ final class GuestFiles {
         }
     }
 
-    /**
-     * iDroid's daemon jobs (installer + virtual camera) in launchd's job cache, where missing
-     * (`fwprep job`, the one place that writes the cache: a firmware install makes it again).
-     */
-    private static void ensureOwnJobs(Context c, File root, boolean wantInstaller, boolean wantCamera) {
+    // fwprep owns the job cache, which a firmware install replaces.
+    private static void daemonJobs(Context c, File root, boolean wantDaemons, boolean wantCamera) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
         try {
             // A binary plist keeps its strings as they are: each label is in it once its job is.
-            String text = new String(readAll(cache), java.nio.charset.StandardCharsets.ISO_8859_1);
-            boolean needInstaller = wantInstaller && !text.contains("dev.idroid.installd");
-            boolean needCamera = wantCamera && !text.contains("dev.idroid.camera");
-            if (!needInstaller && !needCamera) return;
+            String jobs = new String(readAll(cache), java.nio.charset.StandardCharsets.ISO_8859_1);
+            boolean needInstaller = wantDaemons && !jobs.contains("dev.idroid.installd");
+            boolean needDns = wantDaemons
+                    && (jobs.contains("dev.idroid.dns") != new File(root, "usr/libexec/idroid-dns").exists());
+            boolean needCamera = wantCamera && !jobs.contains("dev.idroid.camera");
+            if (!needInstaller && !needDns && !needCamera) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
-                Log.w(TAG, "no fwprep in this build: cannot register guest jobs");
+                Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
                 return;
             }
             Process p = new ProcessBuilder(fwprep.getPath(), "job", "-root", root.getPath())
@@ -92,7 +118,7 @@ final class GuestFiles {
             if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) p.destroy();
             else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
-            Log.w(TAG, "cannot add iDroid launchd jobs", e);
+            Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

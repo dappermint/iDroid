@@ -1,5 +1,5 @@
 # Builds the Android app with every part (ikernel, fwprep, the GPU path, the speaker's driver,
-# the IPA installer) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
+# the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
 #
@@ -12,9 +12,9 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   pull_request:
-    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/ISSUE_TEMPLATE/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/workflows/site.yml', '.github/workflows/issues.yml', '.github/workflows/pr-review.yml', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/prompts/**']
   workflow_dispatch:
 
 concurrency:
@@ -47,32 +47,76 @@ jobs:
           go-version-file: tools/fwprep/go.mod
           cache-dependency-path: tools/fwprep/go.sum
 
-      # reims-vgpu's build (Rust) is most of the time: its dependencies and its target directory
-      # are kept between runs, per pinned sources and patches.
+      # reims-vgpu's build (Rust) is most of the time: its dependencies, its target directory and
+      # the two working copies themselves are kept between runs, per pinned sources and patches.
+      # The working copies are kept because cargo goes by the sources' times: a new clone is
+      # newer than a kept target directory, and every crate of the two is built again.
       - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            work/src/reims-vgpu/target
-          key: gpu-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
-          restore-keys: gpu-
+            work/src/reims-vgpu
+            work/src/metal2vulkan
+          key: gpu2-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: gpu2-
+
+      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
+      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
+      # its notices changed.
+      - uses: actions/cache@v6
+        id: driver
+        with:
+          path: build/gpu/driver
+          key: driver-${{ hashFiles('scripts/gpu-sources.sh', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/env.sh', '.github/workflows/apk.yml') }}
+
+      # The Metal bundle is built from the same sources and this tree's gpu/bundle alone, with
+      # the Xcode this file names: kept whole, and not built where nothing of that changed.
+      - uses: actions/cache@v6
+        id: bundle
+        with:
+          path: build/gpu/bundle/reims-graphics.bundle
+          key: bundle-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh', '.github/workflows/apk.yml') }}
 
       - name: GPU sources
         run: |
-          scripts/gpu-sources.sh
+          # Working copies kept from another pin or other patches (restore-keys) do not match:
+          # cloned anew then, beside the target directory, which keeps the dependencies' builds.
+          # A kept working copy's index keeps its time: git's reads write it anew, and reims-vgpu's
+          # library is built again (its link, minutes) where the index is newer than its last build.
+          IDX=work/src/reims-vgpu/.git/index
+          if [ -f $IDX ]; then touch -r $IDX "$RUNNER_TEMP/index-time"; fi
+          if scripts/gpu-sources.sh; then
+            if [ -f "$RUNNER_TEMP/index-time" ]; then touch -r "$RUNNER_TEMP/index-time" $IDX; fi
+          else
+            for d in work/src/reims-vgpu work/src/metal2vulkan; do
+              git -C $d status --short | head -20
+              git -C $d diff --full-index | diff - gpu/patches/${d##*/}.patch | head -60 || true
+            done
+            find work/src/reims-vgpu work/src/metal2vulkan -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
+            scripts/gpu-sources.sh
+          fi
           cd work/src/reims-vgpu
           rustup toolchain install   # the one its rust-toolchain.toml names
           rustup target add aarch64-linux-android
 
       - name: ikernel
         run: scripts/build.sh
-      - name: Speaker driver and IPA installer (iOS)
+      - name: Speaker driver, IPA installer and DNS bridge (iOS)
         run: |
           scripts/build-audio.sh
           scripts/build-installer.sh
+          scripts/build-dns.sh
       - name: GPU library, Metal bundle, host
-        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib bundle host
+        env:
+          BUNDLE: ${{ steps.bundle.outputs.cache-hit != 'true' && 'bundle' || '' }}
+        run: JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh lib $BUNDLE host
+      - name: Turnip and libadrenotools (gpu-host --driver)
+        if: steps.driver.outputs.cache-hit != 'true'
+        run: |
+          brew install meson bison flex glslang
+          python3 -m pip install --user --break-system-packages mako packaging pyyaml
+          PATH="$(brew --prefix bison)/bin:$(brew --prefix flex)/bin:$PATH" scripts/build-gpu.sh driver
 
       - name: Signing key
         env:

@@ -5,6 +5,7 @@ package aea
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/hpke"
@@ -16,8 +17,10 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"time"
 )
 
 type fcsResponse struct {
@@ -45,6 +48,67 @@ func (k PrivateKey) UnmarshalBinaryPrivateKey() ([]byte, error) {
 
 type Metadata map[string][]byte
 
+var (
+	fcsDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		return d.DialContext(ctx, network, addr)
+	}
+	fcsRetryDelay = 500 * time.Millisecond
+)
+
+func fetchFCSKey(keyURL string) ([]byte, error) {
+	// Try the system default (dual-stack) first, then fall back to IPv4 when a broken
+	// IPv6 path resets the connection after TCP connect (which Go's Happy Eyeballs does
+	// not fall back from), and finally retry dual-stack for IPv6-only networks.
+	networks := []string{"tcp", "tcp4", "tcp"}
+	var lastErr error
+	for i, network := range networks {
+		if i == len(networks)-1 && fcsRetryDelay > 0 {
+			time.Sleep(fcsRetryDelay)
+		}
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{
+				Proxy:               http.ProxyFromEnvironment,
+				TLSHandshakeTimeout: 10 * time.Second,
+			}
+		}
+		tr.ResponseHeaderTimeout = 15 * time.Second
+		netName := network
+		tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return fcsDialContext(ctx, netName, addr)
+		}
+		client := &http.Client{
+			Transport: tr,
+			Timeout:   30 * time.Second,
+		}
+		resp, err := client.Get(keyURL)
+		if err != nil {
+			tr.CloseIdleConnections()
+			lastErr = fmt.Errorf("failed to connect to fcs-key URL: %w", err)
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		tr.CloseIdleConnections()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("failed to connect to fcs-key URL: %s", resp.Status)
+			if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+				continue
+			}
+			return nil, lastErr
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("failed to read fcs-key URL: %w", readErr)
+			continue
+		}
+		return body, nil
+	}
+	return nil, lastErr
+}
+
 // GetPrivateKey fetches the archive's private key from the URL its metadata names (Apple's
 // key server), or takes `data` (a PEM key) when given.
 func (md Metadata) GetPrivateKey(data []byte) (map[string]PrivateKey, error) {
@@ -57,15 +121,7 @@ func (md Metadata) GetPrivateKey(data []byte) (map[string]PrivateKey, error) {
 	if !ok {
 		return nil, fmt.Errorf("fcs-key-url key NOT found")
 	}
-	resp, err := http.Get(string(privKeyURL))
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to fcs-key URL: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("failed to connect to fcs-key URL: %s", resp.Status)
-	}
-	privKey, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	privKey, err := fetchFCSKey(string(privKeyURL))
 	if err != nil {
 		return nil, err
 	}

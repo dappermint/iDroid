@@ -52,6 +52,8 @@ final class Kernel {
         cmd.add(BuildConfig.HOST_SOCKET_PREFIX);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
+        cmd.add("--battery-socket");
+        cmd.add(BatteryLink.socketPath(c).getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
         cmd.addAll(lines(new File(home, "ikernel.args")));
@@ -161,6 +163,10 @@ final class Kernel {
         }
     }
 
-    /** How long the GPU's host may take to write its caches and end (killAll). */
+    /**
+     * How long the GPU's host may take to write its caches and end (killAll): past its own quiesce
+     * deadline (2.5 s, gpu-host.cpp's exit_on_sigterm), so that a quiesce that takes its whole
+     * time still reaches the last write.
+     */
     private static final long HOST_EXIT_MS = 3000;
 }

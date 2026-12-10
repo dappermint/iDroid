@@ -334,6 +334,8 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
 
 }  // namespace
 
+void port_gone(uint32_t id) { drop_global(id); }
+
 void init() {
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
@@ -354,6 +356,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
+      // WebKit retries with a linear surface if the Apple lossless format
+      // cannot be allocated. A successful allocation leaves its tiles blank.
+      if (props->pixel_format == 0x26773372 || props->pixel_format == 0x26623338)  // '&w3r', '&b38'
+        return kIOReturnUnsupported;
       Props p = *props;
       if (!layout(p)) return kIOReturnBadArgument;
       uint32_t id = 0;
@@ -388,8 +394,10 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
       return lookup(static_cast<uint32_t>(in[0]), struct_out);
-    case 13: {  // limits: maximum bytes per row, width, height; version 1 at 0x22
+    case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
+      uint32_t align_masks[2] = {63, 63};  // 64-byte alignment for plane offsets and row strides (matches layout())
+      memcpy(struct_out.data(), align_masks, sizeof align_masks);
       uint64_t v[3] = {16384ull * 16, 16384, 16384};
       memcpy(struct_out.data() + 8, v, sizeof v);
       uint16_t one = 1;
@@ -408,7 +416,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         shm::Hold h(g->lock);
         Surface* s = find(static_cast<uint32_t>(in[0]));
         if (!s) return kIOReturnNotFound;
-        s->refs++;  // the port keeps the surface (never returned: ports are not tracked)
+        s->refs++;  // held until the last send right goes away
       }
       if (out.empty()) out.resize(1);
       out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);

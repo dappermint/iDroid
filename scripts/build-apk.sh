@@ -148,6 +148,15 @@ if [ -f build/gpu/host/bin/gpu-host ] && [ -d build/gpu/bundle/reims-graphics.bu
   cp -R build/gpu/bundle/reims-graphics.bundle "$O/assets/gpu/"
   (cd "$O" && zip -q -r base.apk lib/arm64-v8a/libgpuhost.so lib/arm64-v8a/libreims_vgpu.so \
     lib/arm64-v8a/libreims_vgpu_compile.so assets/gpu)
+  # Turnip and what loads it (scripts/build-gpu.sh driver), which the host takes where the
+  # device's own driver is below the floor (app/src/.../Gpu.java), with their licenses.
+  if [ -f build/gpu/driver/libvulkan_freedreno.so ]; then
+    cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"
+    DRIVER_LIBS="$(cd build/gpu/driver && ls *.so | sed 's|^|lib/arm64-v8a/|')"
+    (cd "$O" && zip -q base.apk $DRIVER_LIBS)
+  else
+    echo "build-apk.sh: no build/gpu/driver: no Turnip where the device's driver is below the floor"
+  fi
 else
   echo "build-apk.sh: no build/gpu: the app will draw on the CPU"
 fi
@@ -175,6 +184,12 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
+# The licenses of Turnip and libadrenotools, where the package carries them (above).
+if [ -f "$O/lib/arm64-v8a/libvulkan_freedreno.so" ]; then
+  mkdir -p "$O/assets"
+  cat build/gpu/driver/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
 # The speaker's driver (scripts/build-audio.sh), which the app puts into the root at every boot
 # (app/src/.../GuestFiles.java).
 if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
@@ -184,22 +199,24 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
-if [ -f build/guest-camera/iDroidCamera.appex/iDroidCamera ]; then
+if [ -f build/guest-camera/iDroidCamera.appex/iDroidCamera ] || [ -f build/guest-camera/MediaCapture/ISP.mediacapture ]; then
   mkdir -p "$O/assets/camera"
-  cp -R build/guest-camera/iDroidCamera.appex "$O/assets/camera/"
+  [ -f build/guest-camera/iDroidCamera.appex/iDroidCamera ] && cp -R build/guest-camera/iDroidCamera.appex "$O/assets/camera/"
+  [ -f build/guest-camera/MediaCapture/ISP.mediacapture ] && cp -R build/guest-camera/MediaCapture "$O/assets/camera/"
   (cd "$O" && zip -q -r base.apk assets/camera)
 else
   echo "build-apk.sh: no build/guest-camera: iOS will have no camera extension"
 fi
-# The app installer's daemon (scripts/build-installer.sh), put into the root at every boot
-# with its launchd job (GuestFiles; the job needs libfwprep.so, below).
-if [ -f build/guest-installer/idroid-installd ]; then
-  mkdir -p "$O/assets/installer"
-  cp build/guest-installer/idroid-installd "$O/assets/installer/"
-  (cd "$O" && zip -q -r base.apk assets/installer)
-else
-  echo "build-apk.sh: no build/guest-installer: IPA files cannot be installed"
-fi
+# GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
+mkdir -p "$O/assets/daemons"
+for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
+  if [ -f "$daemon" ]; then
+    cp "$daemon" "$O/assets/daemons/"
+  else
+    echo "build-apk.sh: no $daemon"
+  fi
+done
+(cd "$O" && zip -q -r base.apk assets/daemons)
 # The app's own license, for the settings' license page.
 mkdir -p "$O/assets" && cp LICENSE "$O/assets/LICENSE"
 (cd "$O" && zip -q base.apk assets/LICENSE)

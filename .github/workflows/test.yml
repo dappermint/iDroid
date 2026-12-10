@@ -1,0 +1,210 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Runs what needs neither a device nor the firmware, on every pull request: fwprep's own
+# tests, and ikernel's host-side tests on an arm64 Linux runner (IDROID_TARGET=local,
+# scripts/device.sh: ikernel needs nothing of Android's but the kernel).
+#
+# The NDK has no arm64 Linux build, so ikernel and the tests are built on x86-64 and carried
+# to the arm64 runner as the run's artifact.
+#
+# The last step of `local` is a probe, not a test: ikernel started on an empty root, which
+# says whether the runner's kernel and processor let it get as far as loading a guest
+# program (the shared arena, the address space's reservation, seccomp).
+#
+# `guest` runs the guest tests (scripts/test-guest.sh) on the firmware, which the runner
+# makes itself as a phone does: the IPSW from Apple's servers (the app's FirmwareDownload.java
+# has the same address), then `fwprep install`, three minutes together. Nothing of the
+# firmware is kept after the run, neither as an artifact nor in a cache.
+#
+# It then compares this ikernel with the one of the base (a pull request's target branch; the
+# commit before, on main) by the guest's timings of its basic operations, the two run in turn
+# on the same runner (scripts/bench-compare.py, which says when an operation counts as
+# slower). The table is in the run's summary.
+name: Test
+
+on:
+  push:
+    branches: [main, 'ci/**']
+    paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
+  pull_request:
+    paths-ignore: ['site/**', '**/*.md', '.github/ISSUE_TEMPLATE/**', '.github/prompts/**']
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the base's commit, built beside this one
+      - name: NDK
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+      - name: ikernel
+        run: scripts/build.sh
+      - name: Host tests
+        run: scripts/test-host.sh build
+      # The base's ikernel, for the comparison of the two (the guest job). A pull request is
+      # checked out merged into its target branch, whose commit is the merge's first parent.
+      - name: ikernel of the base
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          case "$EVENT" in
+            pull_request) BASE=$(git rev-parse HEAD^1) ;;
+            push) if [ "$GITHUB_REF" = refs/heads/main ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                    BASE=$BEFORE
+                  else
+                    BASE=$(git merge-base origin/main HEAD)
+                  fi ;;
+            *) BASE=$(git merge-base origin/main HEAD) ;;
+          esac
+          [ "$BASE" != "$(git rev-parse HEAD)" ] || BASE=$(git rev-parse HEAD^)
+          echo "base: $(git log -1 --format='%h %s' "$BASE")"
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE"
+          "$RUNNER_TEMP/base/scripts/build.sh"
+          cp "$RUNNER_TEMP/base/build/android/ikernel" build/android/ikernel-base
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64
+          path: |
+            build/android/ikernel
+            build/android/ikernel-base
+            build/host/locktest
+          if-no-files-found: error
+
+  fwprep:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: go vet and test
+        working-directory: tools/fwprep
+        run: |
+          go vet ./...
+          go test ./...
+
+  local:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      IDROID_TARGET: local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-arm64
+          path: build
+      - name: Runner
+        run: |
+          uname -srm
+          getconf PAGESIZE
+          grep -m1 -E '^Features' /proc/cpuinfo
+          grep -m1 -E '^CPU part' /proc/cpuinfo
+          file build/android/ikernel build/host/locktest || true
+      - name: Host tests
+        run: |
+          scripts/test-host.sh 2>&1 | tee locktest.log
+          grep -q '^done$' locktest.log
+      - name: Probe ikernel on an empty root
+        run: |
+          chmod 755 build/android/ikernel
+          mkdir -p work/local/root
+          set +e
+          build/android/ikernel; echo "no arguments: exit $?"
+          build/android/ikernel --root work/local/root --panel-port 0 --log load,missing /usr/local/bin/hello
+          echo "empty root: exit $?"
+          sudo dmesg 2>/dev/null | tail -5
+          exit 0
+
+  guest-build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - name: Guest tests (arm64e, iOS SDK)
+        run: |
+          scripts/build-guest.sh
+          rm -rf build/guest/*.dSYM
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest
+          path: build/guest/
+          if-no-files-found: error
+
+  guest:
+    needs: [build, guest-build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      IDROID_TARGET: local
+      IDROID_LOCAL_DIR: ${{ github.workspace }}/work/local
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-arm64
+          path: build
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest
+          path: build/guest
+      - name: Room for the firmware
+        run: |
+          # The IPSW (11.4 GB) and the root made of it (22 GB) are there together.
+          df -h /
+          mkdir -p "$IDROID_LOCAL_DIR"
+          [ "$(df --output=avail -BG "$IDROID_LOCAL_DIR" | tail -1 | tr -dc 0-9)" -ge 40 ]
+      - name: fwprep
+        run: |
+          chmod 755 build/android/ikernel build/android/ikernel-base build/host/locktest build/guest/*
+          scripts/build-fwprep.sh host
+      - name: IPSW
+        run: |
+          time curl -fsSL --retry 5 --retry-all-errors -C - -o "$IDROID_LOCAL_DIR/fw.ipsw" "$IPSW_URL"
+          ls -l "$IDROID_LOCAL_DIR/fw.ipsw"
+      - name: Install the firmware
+        run: |
+          # fwprep prints a line of progress per file: only its steps and its end are shown.
+          set -o pipefail
+          time build/host/fwprep install -local-ipsw -firmware "$IDROID_LOCAL_DIR/firmware" \
+            -root "$IDROID_LOCAL_DIR/root" -ikernel "$PWD/build/android/ikernel" \
+            < "$IDROID_LOCAL_DIR/fw.ipsw" 2>&1 | grep -v '^progress ' | tail -60
+          rm -f "$IDROID_LOCAL_DIR/fw.ipsw"
+          du -sh "$IDROID_LOCAL_DIR/root"; df -h "$IDROID_LOCAL_DIR"
+      - name: Guest tests
+        run: |
+          scripts/run.sh /usr/local/bin/hello 2>&1 | tail -20 || true
+          time scripts/test-guest.sh
+      - name: Basic operations, base against head
+        run: |
+          scripts/bench-compare.py --summary "$GITHUB_STEP_SUMMARY" "$IDROID_LOCAL_DIR/root" \
+            build/android/ikernel-base build/android/ikernel

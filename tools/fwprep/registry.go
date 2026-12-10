@@ -5,9 +5,11 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -399,6 +401,8 @@ func buildRegistry(dt *dtNode) *regNode {
 	services = append(services, hid("touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
 	services = append(services, hid("buttons", "Buttons", 0x0C, 0x01, nil))
 
+	services = append(services, batteryService(id))
+
 	var find func(n *regNode, name string) *regNode
 	find = func(n *regNode, name string) *regNode {
 		if n.name == name {
@@ -458,6 +462,27 @@ func buildRegistry(dt *dtNode) *regNode {
 			{"OSKernelCPUType", vU32(0x0100000C)}, {"OSKernelCPUSubtype", vU32(2)},
 			{"IORegistryPlanes", vDict{{"IOService", vStr("IOService")}, {"IODeviceTree", vStr("IODeviceTree")}}}},
 		children: []*regNode{platform, tree}}
+}
+
+// powerd matches this IOPMPowerSource. The kernel overlays one host reading per
+// request. Capacities are in mAh, except CurrentCapacity and MaxCapacity (percent).
+func batteryService(id *ids) *regNode {
+	return service("AppleSmartBattery", "AppleSmartBattery", cat(base, "IOPMPowerSource"),
+		vDict{{"IOUserClientClass", vStr("AppleSmartBatteryManagerUserClient")},
+			{"BatteryInstalled", vBool(false)}, {"ExternalConnected", vBool(false)},
+			{"AppleRawExternalConnected", vBool(false)}, {"ExternalChargeCapable", vBool(false)},
+			{"IsCharging", vBool(false)}, {"FullyCharged", vBool(false)}, {"AtCriticalLevel", vBool(false)},
+			{"CurrentCapacity", vNum(0)}, {"MaxCapacity", vNum(100)},
+			{"AppleRawCurrentCapacity", vNum(0)}, {"AppleRawMaxCapacity", vNum(3279)},
+			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
+			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
+			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
+			{"BatteryData", vDict{{"DesignCapacity", vNum(3279)}, {"NominalChargeCapacity", vNum(3279)},
+				{"FullAvailableCapacity", vNum(3279)}, {"AppleRawMaxCapacity", vNum(3279)},
+				{"AppleRawCurrentCapacity", vNum(0)}, {"StateOfCharge", vNum(0)},
+				{"Voltage", vNum(0)}, {"CycleCount", vNum(0)}}},
+			// Stable synthetic serial: Android's gauge does not report a battery serial.
+			{"Serial", vStr("IDROIDBATTERY001")}}, id)
 }
 
 // ---- OSSerializeBinary ----
@@ -531,29 +556,145 @@ func nodeValue(n *regNode) value {
 		{"id", vNum(n.id)}, {"planes", vNum(n.planes)}, {"props", n.props}, {"children", children}}
 }
 
-// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
-func makeRegistry(devicetree, out string) error {
-	b, err := os.ReadFile(devicetree)
+func serializeRegistry(root value) []byte {
+	s := &ser{out: []byte{0xd3, 0, 0, 0}}
+	s.value(root, true)
+	return s.out
+}
+
+func readDeviceTree(path string) (*dtNode, []byte, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	b := raw
 	if len(b) > 0 && b[0] == 0x30 {
 		if b, err = im4pPayload(b); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	dt, err := parseDT(b)
+	return dt, raw, err
+}
+
+// makeRegistry turns the phone's DeviceTree (an IM4P, or its payload) into registry.bin.
+func makeRegistry(devicetree, out string) error {
+	dt, _, err := readDeviceTree(devicetree)
 	if err != nil {
 		return err
 	}
-	s := &ser{out: []byte{0xd3, 0, 0, 0}}
-	s.value(nodeValue(buildRegistry(dt)), true)
-	return os.WriteFile(out, s.out, 0o644)
+	return os.WriteFile(out, serializeRegistry(nodeValue(buildRegistry(dt))), 0o644)
+}
+
+// Bump whenever what buildRegistry makes changes: a root made before is made again at its
+// next boot (refreshRegistry).
+const registryVersion = "3\n"
+
+// Where a root keeps its registry, the stamp of the version that made it, and the device
+// tree it was made from.
+const (
+	registryDir   = "System/Library/Caches/idroid"
+	registryFile  = "registry.bin"
+	registryStamp = "registry.version"
+	registryTree  = "DeviceTree"
+)
+
+// refreshRegistry makes the root's registry again when an older fwprep made it: from the
+// kept device tree, from a downloaded tree, or by updating the battery service in place.
+func refreshRegistry(root, tree string) (bool, error) {
+	dir := filepath.Join(root, registryDir)
+	stamp, err := os.ReadFile(filepath.Join(dir, registryStamp))
+	if err == nil && string(stamp) == registryVersion {
+		return false, nil
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	dt, _, keptErr := readDeviceTree(filepath.Join(dir, registryTree))
+	if keptErr == nil {
+		return true, writeRegistry(dir, dt, nil)
+	}
+	if tree != "" {
+		return true, installRegistry(root, tree)
+	}
+	if !os.IsNotExist(keptErr) {
+		return false, fmt.Errorf("read retained device tree: %w", keptErr)
+	}
+	switch string(stamp) {
+	case "", "1\n", "2\n":
+		return true, migrateBatteryRegistry(dir)
+	default:
+		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)
+	}
+}
+
+// installRegistry makes the root's registry from the device tree, and keeps the tree and
+// the version beside it.
+func installRegistry(root, tree string) error {
+	dt, raw, err := readDeviceTree(tree)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeRegistry(dir, dt, raw)
+}
+
+func writeRegistry(dir string, dt *dtNode, keepTree []byte) error {
+	if keepTree != nil {
+		if err := writeRegistryFile(filepath.Join(dir, registryTree), keepTree); err != nil {
+			return err
+		}
+	}
+	return writeRegistryAndStamp(dir, nodeValue(buildRegistry(dt)))
+}
+
+func writeRegistryAndStamp(dir string, v value) error {
+	if err := writeRegistryFile(filepath.Join(dir, registryFile), serializeRegistry(v)); err != nil {
+		return err
+	}
+	return writeRegistryFile(filepath.Join(dir, registryStamp), []byte(registryVersion))
+}
+
+func writeRegistryFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 func registryCmd(args []string) error {
-	if len(args) != 2 {
+	fl := flag.NewFlagSet("registry", flag.ExitOnError)
+	root := fl.String("root", "", "the root whose registry to make again if an older fwprep made it")
+	fl.Parse(args)
+	if *root != "" {
+		if fl.NArg() > 1 {
+			usage()
+		}
+		made, err := refreshRegistry(*root, fl.Arg(0))
+		if made {
+			fmt.Println("registry: made again")
+		}
+		return err
+	}
+	if fl.NArg() != 2 {
 		usage()
 	}
-	return makeRegistry(args[0], args[1])
+	return makeRegistry(fl.Arg(0), fl.Arg(1))
 }

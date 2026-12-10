@@ -148,9 +148,18 @@ final class Setup {
         return new StatFs(Kernel.home(c).getPath()).getAvailableBytes();
     }
 
+    /**
+     * Free storage still needed to download and install the firmware: STORAGE_NEEDED less
+     * what is already in files/firmware/, floored at STORAGE_NEEDED_LOCAL for unpacking.
+     */
+    static long storageNeeded(Context c) {
+        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.TOTAL));
+        return STORAGE_NEEDED - have;
+    }
+
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
     static boolean storageOk(Context c) {
-        return storageOk(c, STORAGE_NEEDED);
+        return storageOk(c, storageNeeded(c));
     }
 
     /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */

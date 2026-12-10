@@ -23,7 +23,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "bsd_net.h"
 #include "darwin.h"
 #include "log.h"
 #include "memobj.h"
@@ -676,12 +675,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
-    case B_socket: *out = net::socket(a); return true;
-    case B_connect: case B_connect_nocancel: *out = net::connect(a); return true;
-    case B_sendto: case B_sendto_nocancel: *out = net::sendto(a); return true;
-    case B_recvfrom: case B_recvfrom_nocancel: *out = net::recvfrom(a); return true;
-    case B_getsockopt: *out = net::getsockopt(a); return true;
-    case B_setsockopt: *out = net::setsockopt(a); return true;
     case B_poll: case B_poll_nocancel: {
       // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
       uint32_t nfds = static_cast<uint32_t>(a[1]);
@@ -951,7 +944,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       return true;
     case B_getsid: *out = Sys::ok(static_cast<uint64_t>(a[0] ? a[0] : 1)); return true;
     case B_setpgid: *out = Sys::ok(); return true;
-    case B_getpgid: case B_getpgrp: *out = Sys::ok(1); return true;
+    case B_getpgid: case B_getpgrp: *out = Sys::ok(proc::kProcessGroup); return true;
     case B_setuid: case B_seteuid: case B_setgid: case B_setegid:
     case B_setreuid: case B_setregid: {
       // XNU's rules: the superuser sets any id (setuid/setgid set all three); others

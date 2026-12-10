@@ -3,6 +3,12 @@
 # Sourced by the scripts that set a device up. Where iOS lives on the device:
 #   IDROID_TARGET=shell (default)  /data/local/tmp/idroid, run by adb's shell user
 #   IDROID_TARGET=app              the app's data directory, run by the app (dev.idroid.panel)
+#   IDROID_TARGET=local            no device: this machine, which has to be arm64 Linux (ikernel
+#                                  needs nothing of Android's but the kernel). The directory is
+#                                  IDROID_LOCAL_DIR (work/local by default), run by this user;
+#                                  adb is not used. For run.sh, test-guest.sh, test-host.sh and
+#                                  prepare-data.sh; booting, the app and the GPU scripts take a
+#                                  device.
 # Defines D (the directory holding root/, disks/, logs), IK (ikernel there), and
 #   dsh 'commands'      run shell commands on the device as the owner of D
 #   dpush LOCAL REMOTE  copy a local file to a path the owner of D can write
@@ -18,7 +24,24 @@
 export ANDROID_SERIAL="${ANDROID_SERIAL:-emulator-5554}"
 PKG=dev.idroid.panel
 STAGE=/data/local/tmp/idroid
-if [ "${IDROID_TARGET:-shell}" = app ]; then
+case "${IDROID_TARGET:-shell}" in
+  shell|app|local) ;;
+  *) echo "IDROID_TARGET=$IDROID_TARGET: shell, app or local" >&2; exit 1 ;;
+esac
+if [ "${IDROID_TARGET:-shell}" = local ]; then
+  case "$(uname -sm)" in
+    "Linux aarch64"|"Linux arm64") ;;
+    *) echo "IDROID_TARGET=local needs arm64 Linux (this is $(uname -sm))" >&2; exit 1 ;;
+  esac
+  D="${IDROID_LOCAL_DIR:-$(pwd)/work/local}"
+  mkdir -p "$D"
+  D="$(cd "$D" && pwd)"
+  STAGE=$D
+  AS=
+  IK=$D/ikernel
+  DEV=$D
+  dpush() { cp "$1" "$2"; }
+elif [ "${IDROID_TARGET:-shell}" = app ]; then
   D=/data/user/0/$PKG/files
   # The app is debuggable: run-as gives its identity (files in its data directory can
   # only be made by it). ikernel is the native library the package manager unpacked.
@@ -59,3 +82,15 @@ dkill() {
     printf '%s\n' 'i=0; n=1; while [ $n -gt 0 ] && [ $i -lt 20 ]; do n=0; i=$((i+1)); for p in $(ps -o pid= -u $(id -u)); do for t in /proc/$p/task/*; do case "$(readlink $t/exe 2>/dev/null)" in */ikernel*|*/libikernel.so) kill -9 $p 2>/dev/null; n=$((n+1)); break;; esac; done; done; done' | adb shell $as sh 2>/dev/null || true
   done
 }
+if [ "${IDROID_TARGET:-shell}" = local ]; then
+  # The same on this machine. dstop and dsystem above go through dsh.
+  dsh() { printf '%s\n' "$1" | sh; }
+  dput() {
+    cmp -s "$1" "$2" && return 0
+    cp "$1" "$2.new" && chmod 755 "$2.new" && mv "$2.new" "$2"
+  }
+  # Only what runs this directory's ikernel: other programs of this user are not a device's.
+  dkill() {
+    dsh 'i=0; n=1; while [ $n -gt 0 ] && [ $i -lt 20 ]; do n=0; i=$((i+1)); for p in $(ps -o pid= -u $(id -u)); do for t in /proc/$p/task/*; do case "$(readlink $t/exe 2>/dev/null)" in "'"$IK"'"|"'"$IK"' (deleted)") kill -9 $p 2>/dev/null; n=$((n+1)); break;; esac; done; done; done' 2>/dev/null || true
+  }
+fi

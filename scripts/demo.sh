@@ -45,9 +45,11 @@ if ! dsh "[ -e $D/root/private/var/.data-volume ]"; then
   dsh "touch $D/root/private/var/.data-volume"
 fi
 scripts/build-fwprep.sh host
-build/host/fwprep registry work/fw/dt/d27ap.dtree build/registry.bin
+rm -rf build/registry  # the registry, its version and the device tree, as the app keeps them
+build/host/fwprep registry -root build/registry work/fw/dt/d27ap.dtree
+R=build/registry/System/Library/Caches/idroid
 dsh "mkdir -p $D/root/System/Library/Caches/idroid"
-dpush build/registry.bin $D/root/System/Library/Caches/idroid/registry.bin
+for f in registry.bin registry.version DeviceTree; do dpush "$R/$f" "$D/root/System/Library/Caches/idroid/$f"; done
 scripts/prepare-data.sh >/dev/null
 scripts/install-audio.sh
 # What the app's first-run guide would have the user do is done (the limit above, the

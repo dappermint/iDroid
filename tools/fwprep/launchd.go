@@ -330,6 +330,8 @@ var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.seld":                             true,
 	"com.apple.aonsensed":                        true,
 	"dev.idroid.installd":                        true,
+	"dev.idroid.dns":                             true,
+	"dev.idroid.camera":                          true,
 }
 
 // pruneLaunchdCache rewrites /System/Library/xpc/launchd.plist (the firmware's sole job
@@ -425,12 +427,12 @@ func pruneLaunchdDoc(doc map[string]any) {
 	}
 }
 
-// iDroid's own daemons, which launchd takes from the job cache like the firmware's: the app
-// installer (guest/installer) and virtual camera CMIO extension (guest/camera); the app puts
-// their programs into the root at every boot.
+// GuestFiles installs the bundled daemons in /usr/libexec and camera extension before launchd starts.
 const (
 	installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+	dnsJobKey       = "/System/Library/LaunchDaemons/dev.idroid.dns.plist"
 	cameraJobKey    = "/System/Library/LaunchDaemons/dev.idroid.camera.plist"
+	mdnsJobKey      = "/System/Library/LaunchDaemons/com.apple.mDNSResponder.plist"
 )
 
 func installerJob() map[string]any {
@@ -486,14 +488,35 @@ func ensureOwnJobs(root string) error {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
 	wantInstaller := installerJob()
-	wantCamera := cameraJob()
 	changed := false
 	if !reflect.DeepEqual(lds[installerJobKey], wantInstaller) {
 		lds[installerJobKey] = wantInstaller
 		changed = true
 	}
-	if !reflect.DeepEqual(lds[cameraJobKey], wantCamera) {
-		lds[cameraJobKey] = wantCamera
+	wantCamera := cameraJob()
+	if _, statErr := os.Stat(filepath.Join(root, "Library/SystemExtensions/iDroidCamera.appex/iDroidCamera")); statErr == nil {
+		if !reflect.DeepEqual(lds[cameraJobKey], wantCamera) {
+			lds[cameraJobKey] = wantCamera
+			changed = true
+		}
+	}
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
+	const service = "com.apple.dnssd.service"
+	_, err = os.Stat(filepath.Join(root, "usr/libexec/idroid-dns"))
+	if err == nil && services != nil {
+		job := map[string]any{
+			"Label":            "dev.idroid.dns",
+			"ProgramArguments": []any{"/usr/libexec/idroid-dns"},
+			"UserName":         "mobile",
+			"MachServices":     map[string]any{service: true},
+		}
+		changed = changed || services[service] != nil || !reflect.DeepEqual(lds[dnsJobKey], job)
+		delete(services, service)
+		lds[dnsJobKey] = job
+	} else if os.IsNotExist(err) && lds[dnsJobKey] != nil && services != nil {
+		delete(lds, dnsJobKey)
+		services[service] = true
 		changed = true
 	}
 	if !changed {

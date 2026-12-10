@@ -5,10 +5,11 @@
 # the device, one ikernel per test, and the host-side tests. Needs scripts/build.sh and
 # scripts/build-guest.sh to have run. Stops a system booted with scripts/boot.sh; with
 # IDROID_TARGET=app the tests run on the app's firmware beside the app's system, which goes
-# on (scripts/run.sh).
+# on (scripts/run.sh); with IDROID_TARGET=local they run on this machine (arm64 Linux), no
+# device and no adb.
 #   scripts/test-guest.sh [test...]
 cd "$(dirname "$0")/.."
-TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce rwlock}"
+TESTS="${*:-foundation spawn fork xpcreply xpcburst manyports portsets surfacetiles bigdir volattr clone mementry workloops workloop_sync bootfixes killed mincore persona settid isa portchurn devid workgroup remapshare vmcopy sendonce machnotify rwlock semshare surfaceport network}"
 failed=0
 for t in $TESTS; do
   if scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then

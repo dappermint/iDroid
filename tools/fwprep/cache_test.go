@@ -34,7 +34,7 @@ var pauthCases = []struct {
 	{"ldraa x0, [x1, #248]! -> ldr pre-index", 0xF821FC20, 0xF84F8C20},
 	{"ldraa x0, [x1, #256]!: no LDR takes it", 0xF8220C20, 0},
 	{"xpacd x17", 0xDAC147F1, insnNop},
-	{"xpaci x0: left", 0xDAC143E0, 0},
+	{"xpaci x0: left (Options.NoPauth)", 0xDAC143E0, 0},
 	{"pacga x0, x1, x2: left", 0x9AC23020, 0},
 	{"fjcvtzs w0, d1: left", 0x1E7E0020, 0},
 	{"pacibsp: a hint, left", 0xD503237F, 0},
@@ -106,6 +106,73 @@ func TestRewritePauthSections(t *testing.T) {
 	}
 	if n := rewriteCode(b, m, Options{}); n != 0 {
 		t.Errorf("second pass rewrote %d", n)
+	}
+}
+
+// A mapping with no image holds the cache's stubs: only a stub's own branch changes.
+func TestRewriteStubs(t *testing.T) {
+	const foff = 0x4000
+	b := make([]byte, foff+0x1000)
+	for i, w := range []uint32{
+		0xB02CF191, 0x9139A231, stubLoad, stubBranch, // adrp x17; add x17; ldr x16, [x17]; braa x16, x17
+		stubBranch,             // the branch's bits alone: data
+		0xDAC143F1, 0xD65F0FFF, // xpaci, retab: not a stub's
+		stubLoad, 0xD61F0200, // rewritten already
+	} {
+		binary.LittleEndian.PutUint32(b[foff+0x800+i*4:], w)
+	}
+	m := mapping{addr: 0x188134000, size: 0x1000, foff: foff, initp: 5}
+	want := append([]uint32{}, words(b, foff+0x800, foff+0x804, foff+0x808)...)
+	want = append(want, 0xD61F0200, stubBranch, 0xDAC143F1, 0xD65F0FFF, stubLoad, 0xD61F0200)
+	check := func(n, wantN int) {
+		t.Helper()
+		if n != wantN {
+			t.Errorf("rewrote %d, want %d", n, wantN)
+		}
+		var got []uint32
+		for i := uint64(0); i < 9; i++ {
+			got = append(got, binary.LittleEndian.Uint32(b[foff+0x800+i*4:]))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("got %#08x, want %#08x", got, want)
+		}
+	}
+	stubs := slices.Clone(want)
+	want[3] = stubBranch
+	check(rewriteCode(b, m, Options{}), 0) // a host with PAuth: as it is
+	check(rewriteCode(b, m, Options{Ldar: true}), 0)
+	want = stubs
+	check(rewriteCode(b, m, Options{NoPauth: true}), 1)
+	check(rewriteCode(b, m, Options{NoPauth: true}), 0)
+}
+
+// XPACI becomes a NOP only with Options.NoPauth; XPACLRI is a hint and stays.
+func TestRewriteCodeXpaci(t *testing.T) {
+	for _, o := range []Options{{}, {NoPauth: true}} {
+		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+		binary.LittleEndian.PutUint32(b[m.foff+0x1000:], 0xDAC143F1) // xpaci x17
+		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xD50320FF) // xpaclri
+		rewriteCode(b, m, o)
+		want := []uint32{0xDAC143F1, 0xD50320FF}
+		if o.NoPauth {
+			want[0] = insnNop
+		}
+		if got := words(b, m.foff+0x1000, m.foff+0x1004); !slices.Equal(got, want) {
+			t.Errorf("NoPauth %v: got %#08x, want %#08x", o.NoPauth, got, want)
+		}
+	}
+}
+
+// A mapping with an image is rewritten by its sections alone, stubs' bits in its data or not.
+func TestRewriteStubsNotInImages(t *testing.T) {
+	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
+	binary.LittleEndian.PutUint32(b[m.foff+0x2000:], stubLoad)
+	binary.LittleEndian.PutUint32(b[m.foff+0x2004:], stubBranch)
+	if n := rewriteCode(b, m, Options{NoPauth: true}); n != 2 {
+		t.Fatalf("rewrote %d, want 2", n)
+	}
+	if got := words(b, m.foff+0x2000, m.foff+0x2004); !slices.Equal(got, []uint32{stubLoad, stubBranch}) {
+		t.Errorf("data changed: %#08x", got)
 	}
 }
 

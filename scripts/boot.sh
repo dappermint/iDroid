@@ -18,8 +18,11 @@ dkill
 [ "$1" = stop ] && exit 0
 adb push -q build/android/ikernel $D/ikernel >/dev/null
 scripts/build-fwprep.sh host
-build/host/fwprep registry work/fw/dt/d27ap.dtree build/registry.bin
-adb push -q build/registry.bin $D/root/System/Library/Caches/idroid/registry.bin >/dev/null
+rm -rf build/registry  # the registry, its version and the device tree, as the app keeps them
+build/host/fwprep registry -root build/registry work/fw/dt/d27ap.dtree
+R=build/registry/System/Library/Caches/idroid
+for f in registry.bin registry.version DeviceTree; do adb push -q "$R/$f" "$D/root/System/Library/Caches/idroid/$f" >/dev/null; done
+scripts/install-dns.sh
 scripts/prepare-data.sh >/dev/null
 scripts/install-audio.sh
 scripts/install-installer.sh

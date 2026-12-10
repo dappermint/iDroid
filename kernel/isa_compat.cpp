@@ -115,8 +115,9 @@ uint64_t generic_code(uint64_t pointer, uint64_t modifier) {
 // The cache already contains unsigned addresses and ikernel disables guest
 // address-authentication keys on hosts that implement them. The shared cache's
 // authenticated branches, PAC/AUT, XPACD and most LDRAA are rewritten to plain forms when
-// it is prepared (tools/fwprep/cache.go: rewritePauth); what reaches here is XPACI, the
-// LDRAA whose offset no LDR takes, and code outside the cache (dyld, the programs).
+// it is prepared, and XPACI and the stubs' BRAA where fwprep ran on a host without PAuth
+// (tools/fwprep/cache.go: rewriteCode); what reaches here is the LDRAA whose offset no LDR
+// takes, corecrypto, and code outside the cache (dyld, the programs).
 bool address_pac(mcontext_t& m, uint32_t insn) {
   const uint32_t op = insn & 0xffffe000u;
   const uint32_t unary = insn & 0xffffffe0u;
