@@ -33,11 +33,17 @@ struct Block {  // header in front of every allocation
   Block* next;    // free list link
 };
 
-struct Header {
+struct alignas(64) ClassBucket {
   Lock lock;
-  uint64_t bump;  // offset of the first unused byte
-  Block* free_class[kClasses];
-  Block* free_large;
+  Block* head = nullptr;
+};
+
+struct Header {
+  ClassBucket classes[kClasses];
+  alignas(64) Lock large_lock;
+  Block* free_large = nullptr;
+  alignas(64) Lock bump_lock;
+  uint64_t bump = 0;  // offset of the first unused byte
 };
 
 Header* g_hdr;
@@ -57,7 +63,7 @@ namespace {
 
 constexpr uint32_t kWaiters = FUTEX_WAITERS, kTid = FUTEX_TID_MASK;
 // How long a locker sleeps before it looks whether the owner still exists.
-constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
+constexpr long kOwnerCheckNs = 25 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 inline uint64_t ticks() {
@@ -155,8 +161,17 @@ void Lock::unlock() {
   if (v & kWaiters) syscall(SYS_futex, &s_, FUTEX_WAKE, 1, nullptr, nullptr, 0);
 }
 
+void futex_wake_one(std::atomic<uint32_t>* w) {
+  syscall(SYS_futex, w, FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
 void futex_wake_all(std::atomic<uint32_t>* w) {
   syscall(SYS_futex, w, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+
+void wake_one(std::atomic<uint32_t>* w) {
+  w->fetch_add(1, std::memory_order_release);
+  futex_wake_one(w);
 }
 
 void wake_all(std::atomic<uint32_t>* w) {
@@ -191,35 +206,74 @@ namespace {
 
 Block* alloc_block(size_t n, bool* fresh_out) {
   int c = class_of(n + sizeof(Block));
-  Block* b;
+  Block* b = nullptr;
   bool fresh = false;  // fresh arena memory is already zero (memfd pages)
-  {
-    Hold h(g_hdr->lock);
-    if (c >= 0) {
-      uint64_t size = 32ull << c;
-      if ((b = g_hdr->free_class[c])) {
-        g_hdr->free_class[c] = b->next;
-      } else {
-        fresh = true;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-        b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
-        g_hdr->bump += size;
+  if (c >= 0) {
+    uint64_t size = 32ull << c;
+    ClassBucket& bucket = g_hdr->classes[c];
+    {
+      Hold h(bucket.lock);
+      if ((b = bucket.head)) bucket.head = b->next;
+    }
+    if (!b) {
+      // Release bucket.lock before taking bump_lock (zero lock nesting / deadlock risk).
+      // Bump a small batch for <= 4 KiB classes to amortise bump_lock across bursts.
+      uint32_t batch = size <= 512 ? 8u : size <= 4096 ? 4u : 1u;
+      uint64_t total = size * batch;
+      uint64_t off = 0;
+      {
+        Hold h(g_hdr->bump_lock);
+        if (g_hdr->bump + total > kArenaSize) {
+          if (batch > 1 && g_hdr->bump + size <= kArenaSize) {
+            batch = 1;
+            total = size;
+          } else {
+            fatal("shared arena exhausted");
+          }
+        }
+        off = g_hdr->bump;
+        g_hdr->bump += total;
       }
+      fresh = true;
+      b = reinterpret_cast<Block*>(g_base + off);
       b->size = size;
+      if (batch > 1) {
+        Block* head = reinterpret_cast<Block*>(g_base + off + size);
+        Block* tail = head;
+        for (uint32_t i = 1; i < batch; ++i) {
+          tail->size = size;
+          if (i + 1 < batch) {
+            Block* nxt = reinterpret_cast<Block*>(g_base + off + size * (i + 1));
+            tail->next = nxt;
+            tail = nxt;
+          } else {
+            tail->next = nullptr;
+          }
+        }
+        Hold h(bucket.lock);
+        tail->next = bucket.head;
+        bucket.head = head;
+      }
     } else {
-      uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+      b->size = size;
+    }
+  } else {
+    uint64_t size = (n + sizeof(Block) + 4095) & ~4095ull;
+    {
+      Hold h(g_hdr->large_lock);
       Block** prev = &g_hdr->free_large;
       for (b = g_hdr->free_large; b; prev = &b->next, b = b->next)
         if (b->size == size) { *prev = b->next; break; }
-      if (!b) {
-        fresh = true;
-        g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
-        if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
-        b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
-        g_hdr->bump += size;
-      }
-      b->size = size;
     }
+    if (!b) {
+      fresh = true;
+      Hold h(g_hdr->bump_lock);
+      g_hdr->bump = (g_hdr->bump + 4095) & ~4095ull;
+      if (g_hdr->bump + size > kArenaSize) fatal("shared arena exhausted");
+      b = reinterpret_cast<Block*>(g_base + g_hdr->bump);
+      g_hdr->bump += size;
+    }
+    b->size = size;
   }
   b->next = nullptr;
   if (fresh_out) *fresh_out = fresh;
@@ -260,11 +314,13 @@ void free(void* p) {
   // Give a large block's pages back to the memfd (before the lock: it is still the
   // caller's alone); the block stays reusable.
   if (!small) madvise(reinterpret_cast<uint8_t*>(b) + 4096, b->size > 4096 ? b->size - 4096 : 0, MADV_REMOVE);
-  Hold h(g_hdr->lock);
   if (small) {
-    b->next = g_hdr->free_class[c];
-    g_hdr->free_class[c] = b;
+    ClassBucket& bucket = g_hdr->classes[c];
+    Hold h(bucket.lock);
+    b->next = bucket.head;
+    bucket.head = b;
   } else {
+    Hold h(g_hdr->large_lock);
     b->next = g_hdr->free_large;
     g_hdr->free_large = b;
   }

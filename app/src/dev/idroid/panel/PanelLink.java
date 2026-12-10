@@ -5,8 +5,6 @@ package dev.idroid.panel;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -16,7 +14,8 @@ import java.util.concurrent.LinkedBlockingQueue;
  * state come in, touches and button changes go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    static final int PORT = 27042;
+    static final int PORT = BuildConfig.PANEL_PORT;
+    static final String SOCKET_SUFFIX = "panel";
     private static final int FRAME = 0x42464449;  // 'IDFB'
     private static final int POWER = 0x57504449;  // 'IDPW'
     private static final int TOUCH = 0x43544449;  // 'IDTC'
@@ -40,7 +39,7 @@ final class PanelLink {
     private final Listener listener;
     private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
     private volatile boolean running = true;
-    private volatile Socket socket;
+    private volatile HostSocket socket;
     private long touchTime;  // the time the server has for the touches that follow
     private Thread reader, writer;
 
@@ -57,12 +56,10 @@ final class PanelLink {
 
     void stop() {
         running = false;
-        Socket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
-        reader.interrupt();
-        writer.interrupt();
+        HostSocket s = socket;
+        if (s != null) s.close();
+        if (reader != null) reader.interrupt();
+        if (writer != null) writer.interrupt();
     }
 
     /**
@@ -93,9 +90,7 @@ final class PanelLink {
         ByteBuffer pixels = null;
         byte[] header = new byte[16];
         while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
                 synchronized (this) {  // a new server has no time for the touches yet
                     outgoing.clear();
                     touchTime = 0;
@@ -142,7 +137,7 @@ final class PanelLink {
         while (running) {
             try {
                 byte[] packet = outgoing.take();
-                Socket s = socket;
+                HostSocket s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
                 out.write(packet);

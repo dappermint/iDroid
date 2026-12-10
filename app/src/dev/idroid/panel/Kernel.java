@@ -9,8 +9,6 @@ import android.util.Log;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 
 /**
  * iOS on this device: ikernel (the native library libikernel.so of this package, an
@@ -38,14 +36,20 @@ final class Kernel {
     /** Boots iOS unless it is running already (from this or an earlier app process). */
     static synchronized State boot(Context c) {
         if (!hasFirmware(c)) return State.NO_FIRMWARE;
-        if (process != null && process.isAlive()) return State.RUNNING;
-        if (panelAnswers()) return State.RUNNING;
-        killAll();  // what is left of a boot that no longer serves the panel
+        if (process != null && process.isAlive()) {
+            HostSocket.setTcpFallback(false);
+            return State.RUNNING;
+        }
         File home = home(c);
+        if (panelAnswers(home)) return State.RUNNING;
+        HostSocket.setTcpFallback(false);
+        killAll();  // what is left of a boot that no longer serves the panel
         HomeReady.forget(c);  // the new system says again when its Home Screen is up
         String ikernel = c.getApplicationInfo().nativeLibraryDir + "/libikernel.so";
         java.util.List<String> cmd = new java.util.ArrayList<>();
         cmd.add(ikernel);
+        cmd.add("--panel-socket");
+        cmd.add(BuildConfig.HOST_SOCKET_PREFIX);
         cmd.add("--root");
         cmd.add(new File(home, "root").getPath());
         GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
@@ -91,13 +95,16 @@ final class Kernel {
         process = null;
     }
 
-    private static boolean panelAnswers() {
-        try (Socket s = new Socket()) {
-            s.connect(new InetSocketAddress("127.0.0.1", PanelLink.PORT), 300);
+    private static boolean panelAnswers(File home) {
+        if (HostSocket.probeUnix(PanelLink.SOCKET_SUFFIX)) {
+            HostSocket.setTcpFallback(false);
             return true;
-        } catch (IOException e) {
-            return false;
         }
+        if (new File(home, "tcp-hostlink").exists() && HostSocket.probeTcp(PanelLink.PORT, 300)) {
+            HostSocket.setTcpFallback(true);
+            return true;
+        }
+        return false;
     }
 
     /**

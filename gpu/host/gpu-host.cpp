@@ -43,6 +43,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
+#include <linux/memfd.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -239,6 +242,14 @@ void store32(volatile uint8_t* p, uint32_t v) {
   __atomic_store_n(reinterpret_cast<volatile uint32_t*>(p), v, __ATOMIC_SEQ_CST);
 }
 
+void futex_wake_all(std::atomic<uint32_t>* word) {
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(word), FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+}
+
+void futex_wait(std::atomic<uint32_t>* word, uint32_t expect) {
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(word), FUTEX_WAIT, expect, nullptr, nullptr, 0);
+}
+
 constexpr uint64_t kProducer = offsetof(RgfxRingHeader, producer);
 constexpr uint64_t kConsumer = offsetof(RgfxRingHeader, consumer);
 constexpr uint64_t kConsumerIdle = offsetof(RgfxRingHeader, consumer_idle);
@@ -293,20 +304,30 @@ struct EventPort {
 };
 
 // A guest process's client: its context, its blocks and its queues.
+// Lock order: lock_ -> client_lock. bell_consume_lock never nests with lock_ or client_lock.
 struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
   std::string name;  // its process, for the log
-  int connections = 0;
-  int calls = 0;  // in flight
-  std::atomic<bool> closed{false};  // its close has begun: no call starts
+  int connections = 0;  // protected by Host::lock_
+
+  std::mutex client_lock;
+  std::condition_variable client_changed;
+  int calls = 0;  // in flight (client_lock)
+  std::atomic<bool> closed{false};  // its close has begun: no call starts (written under lock_ + client_lock)
   bool has_context = false;
   uint32_t context = 0;
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
-  std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
-  std::vector<Queue> queues;
+  std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes (client_lock)
+  std::vector<Queue> queues;  // (client_lock)
   uint64_t creating_queue = 0;
-  uint64_t wakes = 0;
+  uint64_t wakes = 0;  // (client_lock)
+  // Per-client shared-memory fast-path page (wake word + doorbell ring).
+  std::mutex bell_consume_lock;
+  std::atomic<bool> bell_stop{false};
+  std::thread bell_thread;
+  int shm_fd = -1;
+  std::atomic<gpulink::ClientShm*> shm{nullptr};
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
   std::map<uint64_t, std::pair<uint64_t, uint64_t>> calls_noted;  // op << 32 | selector -> count, microseconds
@@ -314,6 +335,13 @@ struct Client {
   std::chrono::steady_clock::time_point calls_since;
   // And what was in the command buffers it posted meanwhile: encoders by kind, draws, bytes.
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
+
+  ~Client() {
+    if (bell_thread.joinable()) bell_thread.join();
+    if (gpulink::ClientShm* s = shm.load(std::memory_order_relaxed))
+      munmap(s, gpulink::kClientShmSize);
+    if (shm_fd >= 0) close(shm_fd);
+  }
 };
 
 class Host {
@@ -324,11 +352,16 @@ class Host {
     RvgMemoryMap ram_map = {&ram_range, 1};
     if (surface_ram_bytes) {
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
-      // mapped here for the device, for as long as the process lives.
-      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
+      // mapped here for the device, for as long as the process lives. Allow sealing and seal
+      // size once truncated so /dev/udmabuf can wrap pages from it if available on the kernel.
+      ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+      if (ram_fd_ < 0)
+        ram_fd_ = static_cast<int>(syscall(SYS_memfd_create, "idroid-surfaces", MFD_CLOEXEC));
       void* at = MAP_FAILED;
-      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0)
+      if (ram_fd_ >= 0 && ftruncate(ram_fd_, static_cast<off_t>(surface_ram_bytes)) == 0) {
+        (void)fcntl(ram_fd_, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK);
         at = mmap(nullptr, surface_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, ram_fd_, 0);
+      }
       if (at == MAP_FAILED) {
         say("no surface RAM of %llu MiB (%s): surfaces are copied", (unsigned long long)(surface_ram_bytes >> 20),
             strerror(errno));
@@ -339,6 +372,18 @@ class Host {
         ram_range.physical_address = kSurfaceRamBase;
         ram_range.physical_length = surface_ram_bytes;
         ram_range.host_address = at;
+      }
+    }
+    {
+      // Non-fatal probe of Android dma_heap availability for diagnostics.
+      // Sparse 1 GiB region/surface RAM cannot be eagerly allocated via dma_heap (it wires all
+      // physical pages up front), so dma_heap is only suitable for per-block allocations if accessible.
+      const int heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+      if (heap_fd >= 0) {
+        VERBOSE("dma_heap: /dev/dma_heap/system is accessible");
+        close(heap_fd);
+      } else {
+        VERBOSE("dma_heap: /dev/dma_heap/system unavailable (errno %d: %s)", errno, strerror(errno));
       }
     }
     RvgGraphicsCallbacks cb = {};
@@ -427,6 +472,7 @@ class Host {
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> answer;
+    std::vector<uint8_t> struct_out;
     for (;;) {
       ssize_t n;
       do n = recv(fd, packet.data(), packet.size(), 0);
@@ -440,7 +486,7 @@ class Host {
           sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
         break;
       gpulink::Reply rp = {};
-      std::vector<uint8_t> struct_out;
+      struct_out.clear();
       int pass_fd = -1;
       switch (rq.op) {
         case gpulink::kHello: {
@@ -471,6 +517,13 @@ class Host {
           break;
         case gpulink::kAttach:
           if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
+          break;
+        case gpulink::kClientShm:
+          if (!client) {
+            rp.result = kIOReturnNotOpen;
+            break;
+          }
+          rp.result = open_client_shm(*client, &pass_fd);
           break;
         case gpulink::kEventPort: {
           std::lock_guard<std::mutex> hold(lock_);
@@ -626,6 +679,7 @@ class Host {
             b.writes.size());
     }
     for (auto& [id, c] : clients_) {
+      std::lock_guard<std::mutex> chold(c->client_lock);
       say("client %llu (%s): context %llu, %zu queues, %d calls in flight, wakes %llu%s", (unsigned long long)id,
           c->name.c_str(), (unsigned long long)c->context, c->queues.size(), c->calls,
           (unsigned long long)c->wakes, c->closed.load() ? ", closing" : "");
@@ -774,22 +828,33 @@ class Host {
       }
       take_display_ring();
       std::lock_guard<std::mutex> hold(lock_);
-      bool woke = false;
+      bool any_cb_completed = false;
       for (auto& [id, c] : clients_) {
+        std::lock_guard<std::mutex> chold(c->client_lock);
+        bool client_woke = false;
         for (Queue& q : c->queues) {
           volatile uint8_t* complete = region_ + q.create.complete_offset;
           uint64_t producer = load64(complete + kProducer);
           if (g_verbose) note_posted(*c, q);
           if (producer == q.last_producer) continue;
-          woke |= note_completed(*c, q, complete, producer);
+          any_cb_completed |= note_completed(*c, q, complete, producer);
           q.last_producer = producer;
           if (producer != load64(complete + kConsumer)) {
             c->wakes++;
-            woke = true;
+            client_woke = true;
           }
         }
+        if (client_woke) {
+          if (gpulink::ClientShm* s = c->shm.load(std::memory_order_acquire)) {
+            s->wakes.store(c->wakes, std::memory_order_release);
+            s->wake_seq.fetch_add(1, std::memory_order_seq_cst);
+            futex_wake_all(&s->wake_seq);
+          }
+          c->client_changed.notify_all();
+        }
       }
-      if (woke) changed_.notify_all();
+      if (any_cb_completed && surface_waiters_.load(std::memory_order_acquire) > 0)
+        changed_.notify_all();
     }
   }
 
@@ -977,21 +1042,111 @@ class Host {
     return it->second.get();
   }
 
+  // Drains any ring ids queued in the client's shared-memory doorbell ring.
+  // Safe to call concurrently from the doorbell thread and QueueDestroy/Free/Doorbell/detach.
+  void drain_doorbells(Client& c) {
+    gpulink::ClientShm* s = c.shm.load(std::memory_order_acquire);
+    if (!s) return;
+    std::lock_guard<std::mutex> hold(c.bell_consume_lock);
+    uint32_t cons = s->bell_cons.load(std::memory_order_relaxed);
+    uint32_t prod = s->bell_prod.load(std::memory_order_acquire);
+    while (cons != prod) {
+      const uint32_t ring_id = s->bell_ring[cons & gpulink::kDoorbellRingMask];
+      cons++;
+      s->bell_cons.store(cons, std::memory_order_release);
+      if (ring_id != RGFX_CONTROL_RING_ID) {
+        if (g_trace) say("bell-shm %s: %u at %.2f", c.name.c_str(), ring_id, trace_now_ms());
+        write_reg(RGFX_REG_DOORBELL, ring_id);
+      }
+      if (cons == prod) prod = s->bell_prod.load(std::memory_order_acquire);
+    }
+  }
+
+  void bell_loop(Client& c) {
+    gpulink::ClientShm* s = c.shm.load(std::memory_order_acquire);
+    if (!s) return;
+    for (;;) {
+      drain_doorbells(c);
+      if (c.bell_stop.load(std::memory_order_acquire)) break;
+      const uint32_t seq = s->bell_seq.load(std::memory_order_acquire);
+      s->bell_sleeping.store(1, std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (c.bell_stop.load(std::memory_order_acquire) ||
+          s->bell_prod.load(std::memory_order_acquire) != s->bell_cons.load(std::memory_order_relaxed)) {
+        s->bell_sleeping.store(0, std::memory_order_relaxed);
+        continue;
+      }
+      futex_wait(&s->bell_seq, seq);
+      s->bell_sleeping.store(0, std::memory_order_relaxed);
+    }
+    drain_doorbells(c);
+  }
+
+  int32_t open_client_shm(Client& c, int* out_fd) {
+    std::lock_guard<std::mutex> hold(c.client_lock);
+    if (c.closed.load(std::memory_order_acquire)) return kIOReturnNotOpen;
+    if (c.shm_fd >= 0) {
+      *out_fd = c.shm_fd;
+      return kIOReturnSuccess;
+    }
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-shm", MFD_CLOEXEC));
+    if (fd < 0) return kIOReturnNoMemory;
+    if (ftruncate(fd, gpulink::kClientShmSize) != 0) {
+      close(fd);
+      return kIOReturnNoMemory;
+    }
+    void* map = mmap(nullptr, gpulink::kClientShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+      close(fd);
+      return kIOReturnNoMemory;
+    }
+    auto* s = new (map) gpulink::ClientShm{};
+    s->wakes.store(c.wakes, std::memory_order_release);
+    s->closed.store(0, std::memory_order_release);
+    c.shm_fd = fd;
+    c.shm.store(s, std::memory_order_release);
+    c.bell_thread = std::thread([this, &c] { bell_loop(c); });
+    *out_fd = fd;
+    return kIOReturnSuccess;
+  }
+
+  void stop_client_doorbell(Client& c) {
+    c.bell_stop.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (gpulink::ClientShm* s = c.shm.load(std::memory_order_acquire)) {
+      s->bell_seq.fetch_add(1, std::memory_order_seq_cst);
+      futex_wake_all(&s->bell_seq);
+    }
+    if (c.bell_thread.joinable()) c.bell_thread.join();
+    drain_doorbells(c);
+  }
+
   // A connection of the client's ended: the client's close, at the first that does, and its
   // end at the last.
   void detach(Client* c) {
     bool closer = false;
     {
       std::unique_lock<std::mutex> hold(lock_);
-      if (!c->closed) {
-        c->closed = true;
+      std::unique_lock<std::mutex> chold(c->client_lock);
+      if (!c->closed.load(std::memory_order_acquire)) {
+        c->closed.store(true, std::memory_order_release);
         closer = true;
+        if (gpulink::ClientShm* s = c->shm.load(std::memory_order_acquire)) {
+          s->closed.store(1, std::memory_order_release);
+          s->wake_seq.fetch_add(1, std::memory_order_seq_cst);
+          futex_wake_all(&s->wake_seq);
+        }
+        c->client_changed.notify_all();
         changed_.notify_all();
-        // Its calls in flight leave first: each sees the close at its next look.
-        changed_.wait(hold, [&] { return c->calls == 0; });
+        // Drop global lock_ before waiting for this client's in-flight calls to leave.
+        hold.unlock();
+        c->client_changed.wait(chold, [&] { return c->calls == 0; });
       }
     }
-    if (closer) close_context(*c);
+    if (closer) {
+      stop_client_doorbell(*c);
+      close_context(*c);
+    }
     std::lock_guard<std::mutex> hold(lock_);
     if (--c->connections == 0) {
       VERBOSE("client %llu gone (%s)", (unsigned long long)c->id, c->name.c_str());
@@ -1006,7 +1161,7 @@ class Host {
     std::map<uint64_t, uint64_t> blocks;
     bool had;
     {
-      std::lock_guard<std::mutex> hold(lock_);
+      std::lock_guard<std::mutex> hold(c.client_lock);
       queues.swap(c.queues);
       had = c.has_context;
     }
@@ -1027,6 +1182,7 @@ class Host {
     if (status != RGFX_STATUS_OK)
       say("context %u: its close was answered %u", c.context, status);
     std::lock_guard<std::mutex> hold(lock_);
+    std::lock_guard<std::mutex> chold(c.client_lock);
     rgfxIdChunksHand(id_owners_, RGFX_RESOURCE_ID_SMALL_CHUNKS, &c, nullptr);
     blocks.swap(c.blocks);
     for (const auto& [offset, bytes] : blocks) give_block(offset, bytes);
@@ -1084,8 +1240,11 @@ class Host {
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
+    // Drain any queued shared-memory doorbells before destroying the queue so a ring id is
+    // never rung after RGFX_CMD_OBJECT_DESTROY.
+    drain_doorbells(c);
     {
-      std::lock_guard<std::mutex> hold(lock_);
+      std::lock_guard<std::mutex> hold(c.client_lock);
       auto it = std::find_if(c.queues.begin(), c.queues.end(),
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
       if (it == c.queues.end()) return false;
@@ -1101,23 +1260,27 @@ class Host {
   int32_t call(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
                gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
     {
-      std::lock_guard<std::mutex> hold(lock_);
-      if (c.closed) return kIOReturnNotOpen;
+      std::lock_guard<std::mutex> hold(c.client_lock);
+      if (c.closed.load(std::memory_order_acquire)) return kIOReturnNotOpen;
       c.calls++;
     }
-    const auto began = std::chrono::steady_clock::now();
+    const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
     const uint64_t took =
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
-    std::lock_guard<std::mutex> hold(lock_);
+        g_verbose
+            ? static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began)
+                      .count())
+            : 0;
+    std::lock_guard<std::mutex> hold(c.client_lock);
     c.calls--;
-    changed_.notify_all();
+    if (c.closed.load(std::memory_order_acquire) && c.calls == 0) c.client_changed.notify_all();
     if (g_verbose) note_call(c, rq.op, rq.selector, took);
     return r;
   }
 
   // -v: once a second while a client calls, its calls by operation and selector: how many, and
-  // how long they took here in all (lock_ held).
+  // how long they took here in all (c.client_lock held).
   void note_call(Client& c, uint32_t op, uint32_t selector, uint64_t micros) {
     const auto now = std::chrono::steady_clock::now();
     if (c.calls_noted.empty()) c.calls_since = now;
@@ -1179,6 +1342,7 @@ class Host {
         const bool span_asked = n_out == 6;
         if (n_in != 0 || (n_out != 5 && !span_asked)) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(lock_);
+        std::lock_guard<std::mutex> chold(c.client_lock);
         if (!c.has_context) {
           const uint32_t want = span_asked ? context_units_ : kRgfxContextOldSpanUnits;
           uint32_t first = 0;
@@ -1208,19 +1372,22 @@ class Host {
       case kRgfxAccelMethodResourceIds: {
         if (n_out != 1 && n_out != 2) return kIOReturnBadArgument;
         RgfxIdGrant g;
+        uint32_t ctx = 0;
         {
           std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> chold(c.client_lock);
           if (!c.has_context) return kIOReturnBadArgument;
+          ctx = c.context;
           g = rgfxIdChunkGrant(id_owners_, word, &c);
         }
         if (g.first < 0) {
-          say("context %u: every resource-id chunk is held", c.context);
+          say("context %u: every resource-id chunk is held", ctx);
           return kIOReturnNoResources;
         }
         // The device learns of the chunk before the process does.
         RgfxResourceIdChunk grant = {};
         grant.header.type = g.type;
-        grant.context = c.context;
+        grant.context = ctx;
         grant.chunk = g.chunk;
         post(bytes_of(grant));
         out[0] = g.firstId;
@@ -1234,11 +1401,14 @@ class Host {
           return kIOReturnBadArgument;
         const uint64_t bytes = (size + kPage - 1) & ~(kPage - 1);
         uint64_t offset = 0;
+        uint32_t ctx = 0;
         {
           std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> chold(c.client_lock);
           if (!c.has_context) return kIOReturnBadArgument;
+          ctx = c.context;
           if (!take_block(bytes, align, &offset)) {
-            say("context %u: no room for a block of %llu bytes", c.context, (unsigned long long)bytes);
+            say("context %u: no room for a block of %llu bytes", ctx, (unsigned long long)bytes);
             return kIOReturnNoMemory;
           }
           c.blocks[offset] = bytes;
@@ -1246,7 +1416,7 @@ class Host {
         // Its grant is on the control ring before the process learns of the block.
         RgfxBlockGrant grant = {};
         grant.header.type = RGFX_CMD_BLOCK_GRANT;
-        grant.context = c.context;
+        grant.context = ctx;
         grant.offset = offset;
         grant.size = bytes;
         post(bytes_of(grant));
@@ -1257,12 +1427,15 @@ class Host {
       }
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
+        drain_doorbells(c);
         uint64_t bytes = 0;
+        uint32_t ctx = 0;
         {
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.client_lock);
           auto it = c.blocks.find(in[0]);
           if (it == c.blocks.end()) return kIOReturnBadArgument;
           bytes = it->second;
+          ctx = c.context;
           // No longer the client's to name. A queue whose ring lies in it is the client's to
           // destroy first; one left is no longer watched.
           c.blocks.erase(it);
@@ -1276,7 +1449,7 @@ class Host {
         // Given out again once the device has answered its release OK.
         RgfxBlockRelease release = {};
         release.header.type = RGFX_CMD_BLOCK_RELEASE;
-        release.context = c.context;
+        release.context = ctx;
         release.offset = in[0];
         release.size = bytes;
         std::vector<uint8_t> reply;
@@ -1290,7 +1463,7 @@ class Host {
         });
         if (status_of(reply) != RGFX_STATUS_OK) {
           say("context %u: the release of the block at %#llx was answered %u; it stays held",
-              c.context, (unsigned long long)in[0], status_of(reply));
+              ctx, (unsigned long long)in[0], status_of(reply));
           return kIOReturnSuccess;
         }
         std::lock_guard<std::mutex> hold(lock_);
@@ -1317,7 +1490,7 @@ class Host {
         open.vector = RGFX_CONTROL_VECTOR;
         message.tail.flags = granted;
         {
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.client_lock);
           // The queue's id is in the context's range, and each of its rings lies in one of
           // the client's own blocks.
           if (!c.has_context || (open.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context ||
@@ -1336,7 +1509,7 @@ class Host {
              &reply);
         const uint32_t status = status_of(reply);
         if (status != RGFX_STATUS_OK) {
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.client_lock);
           auto it = std::find_if(c.queues.begin(), c.queues.end(),
                                  [&](const Queue& q) { return q.create.obj_id == open.obj_id; });
           if (it != c.queues.end()) c.queues.erase(it);
@@ -1359,8 +1532,15 @@ class Host {
         uint64_t obj_id = 0;
         memcpy(&type, struct_in, sizeof type);
         memcpy(&obj_id, struct_in + sizeof(RgfxMsgHeader), sizeof obj_id);
+        bool has_context = false;
+        uint32_t ctx = 0;
+        {
+          std::lock_guard<std::mutex> hold(c.client_lock);
+          has_context = c.has_context;
+          ctx = c.context;
+        }
         // Creates and destroys of the client's own objects only.
-        if (!c.has_context || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context)
+        if (!has_context || !rgfxSubmitAdmitted(type) || (obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) != ctx)
           return kIOReturnBadArgument;
         // A destroy of one of the client's queues goes the way QueueDestroy does.
         if (rgfxSubmitRoutesQueueDestroy(type) && destroy_queue_if_tracked(c, obj_id)) {
@@ -1371,8 +1551,8 @@ class Host {
         RgfxRegionSpan spans[kRgfxMaxRegionSpans];
         const int span_count = rgfxRegionSpans(type, struct_in, size, spans);
         if (span_count < 0) return kIOReturnBadArgument;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
+        if (span_count > 0) {
+          std::lock_guard<std::mutex> hold(c.client_lock);
           for (int i = 0; i < span_count; i++)
             if (!in_blocks(c, spans[i].offset, spans[i].length)) return kIOReturnBadArgument;
         }
@@ -1400,17 +1580,13 @@ class Host {
         if (g_trace) note_texture(struct_in, size);
         if (g_verbose) {
           // For the client's `calls:` line: which messages still come one a call.
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.client_lock);
           c.submits_noted[type]++;
         }
         std::vector<uint8_t> reply;
         uint64_t seqno = 0;
         int32_t r = post(std::vector<uint8_t>(struct_in, struct_in + size), reply_type, &reply, &seqno, gone);
-        bool closed_since;
-        {
-          std::lock_guard<std::mutex> hold(lock_);
-          closed_since = c.closed;
-        }
+        const bool closed_since = c.closed.load(std::memory_order_acquire);
         if (rgfxSubmitDestroysBehind(type, true, r == kIOReturnAborted, closed_since)) {
           // Not answered for an asker that has gone, or made for a context that is closing:
           // destroyed, so the device keeps nothing of it.
@@ -1430,7 +1606,14 @@ class Host {
         // each checked as Submit checks one, all before any is posted.
         const bool publishes = n_in == 3;
         const uint64_t size = rq.struct_in_size;
-        if (!c.has_context || (n_in != 0 && !publishes) || n_out != (publishes ? 2u : 1u) || size == 0 ||
+        bool has_context = false;
+        uint32_t ctx = 0;
+        {
+          std::lock_guard<std::mutex> hold(c.client_lock);
+          has_context = c.has_context;
+          ctx = c.context;
+        }
+        if (!has_context || (n_in != 0 && !publishes) || n_out != (publishes ? 2u : 1u) || size == 0 ||
             size > kRgfxSubmitBatchBytes || (publishes && (in[2] & ~uint64_t{kRgfxPublishFlags}) != 0))
           return kIOReturnBadArgument;
         auto header_at = [&](uint64_t at) {
@@ -1449,13 +1632,13 @@ class Host {
           const RgfxMsgHeader h = header_at(at);
           if (h.size == 0 || h.size != rgfxSubmitBatchSize(h.type) || h.size > size - at)
             return kIOReturnBadArgument;
-          if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != c.context) return kIOReturnBadArgument;
+          if ((obj_at(at) >> RGFX_CONTEXT_OBJ_ID_SHIFT) != ctx) return kIOReturnBadArgument;
           at += h.size;
         }
         if (g_trace)
           for (uint64_t at = 0; at < size; at += header_at(at).size) note_texture(struct_in + at, header_at(at).size);
         auto queue_listed = [&](uint64_t obj_id) {
-          std::lock_guard<std::mutex> hold(lock_);
+          std::lock_guard<std::mutex> hold(c.client_lock);
           return std::any_of(c.queues.begin(), c.queues.end(),
                              [&](const Queue& q) { return q.create.obj_id == obj_id; });
         };
@@ -1476,7 +1659,7 @@ class Host {
           from_at = at;
         }
         // The creates posted for a context that closed since: destroyed behind them.
-        if (c.closed.load()) {
+        if (c.closed.load(std::memory_order_acquire)) {
           at = 0;
           for (uint32_t i = 0; i < count; i++) {
             if (rgfxSubmitDestroysBehind(header_at(at).type, true, false, true)) {
@@ -1500,7 +1683,7 @@ class Host {
           bool kept = false, rings = false;
           uint32_t word = 0;
           {
-            std::lock_guard<std::mutex> hold(lock_);
+            std::lock_guard<std::mutex> hold(c.client_lock);
             auto it = std::find_if(c.queues.begin(), c.queues.end(),
                                    [&](const Queue& q) { return q.create.obj_id == in[0]; });
             if (it != c.queues.end() && it->create.submit_offset <= UINT32_MAX) {
@@ -1523,19 +1706,20 @@ class Host {
         if (n_in != 1 || in[0] > UINT32_MAX) return kIOReturnBadArgument;
         // A queue's ring, never the control ring, which is this process's alone.
         if (in[0] == RGFX_CONTROL_RING_ID) return kIOReturnBadArgument;
+        drain_doorbells(c);
         if (g_trace) say("bell %s: %llu at %.2f", c.name.c_str(), (unsigned long long)in[0], trace_now_ms());
         write_reg(RGFX_REG_DOORBELL, static_cast<uint32_t>(in[0]));
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodWaitCompletions: {
         if ((n_in != 1 && n_in != 2) || n_out != 1) return kIOReturnBadArgument;
-        std::unique_lock<std::mutex> hold(lock_);
-        while (c.wakes == in[0] && !c.closed) {
-          changed_.wait_for(hold, std::chrono::milliseconds(200));
-          if (c.wakes == in[0] && !c.closed && peer_gone(fd)) break;
+        std::unique_lock<std::mutex> hold(c.client_lock);
+        while (c.wakes == in[0] && !c.closed.load(std::memory_order_acquire)) {
+          c.client_changed.wait_for(hold, std::chrono::milliseconds(200));
+          if (c.wakes == in[0] && !c.closed.load(std::memory_order_acquire) && peer_gone(fd)) break;
         }
         out[0] = c.wakes;
-        if (c.closed) return kIOReturnNotOpen;
+        if (c.closed.load(std::memory_order_acquire)) return kIOReturnNotOpen;
         return c.wakes == in[0] ? kIOReturnAborted : kIOReturnSuccess;
       }
       case kRgfxAccelMethodSurfaceBlock:
@@ -1591,6 +1775,7 @@ class Host {
     if (!rgfxPortIdsInContext(ctx, event, listen)) return kIOReturnBadArgument;
     {
       std::lock_guard<std::mutex> hold(lock_);
+      std::lock_guard<std::mutex> chold(c.client_lock);
       if (!c.has_context || c.context != ctx ||
           std::none_of(c.queues.begin(), c.queues.end(),
                        [&](const Queue& q) { return q.create.obj_id == listen; }))
@@ -2094,9 +2279,11 @@ class Host {
   // Whether the buffer `seqno` of queue `queue` still runs (lock_ held): not where the queue
   // is gone.
   bool still_runs(uint64_t queue, uint64_t seqno) {
-    for (auto& [id, c] : clients_)
+    for (auto& [id, c] : clients_) {
+      std::lock_guard<std::mutex> chold(c->client_lock);
       for (const Queue& q : c->queues)
         if (q.create.obj_id == queue) return q.completed < seqno;
+    }
     return false;
   }
 
@@ -2309,6 +2496,7 @@ class Host {
     if (!writes.empty()) {
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
       std::unique_lock<std::mutex> queues(lock_);
+      surface_waiters_.fetch_add(1, std::memory_order_seq_cst);
       while (result == kIOReturnSuccess &&
              std::any_of(writes.begin(), writes.end(), [&](const auto& w) { return still_runs(w.first, w.second); })) {
         if (std::chrono::steady_clock::now() >= deadline) {
@@ -2320,6 +2508,7 @@ class Host {
         changed_.wait_for(queues, std::chrono::milliseconds(100));
         if (peer_gone(fd)) result = kIOReturnAborted;
       }
+      surface_waiters_.fetch_sub(1, std::memory_order_release);
     }
     if (written && result == kIOReturnSuccess) {
       RgfxSurfaceDownload download = {};
@@ -2629,8 +2818,9 @@ class Host {
   uint64_t produced_ = 0;
   uint64_t seqno_ = 0;
 
-  std::mutex lock_;  // all below, and every Client
+  std::mutex lock_;  // all below; lock order: lock_ -> Client::client_lock
   std::condition_variable changed_;
+  std::atomic<uint32_t> surface_waiters_{0};  // threads in surface_lock() waiting on changed_
   std::map<uint64_t, Waiter> waiters_;
   std::map<uint64_t, std::unique_ptr<Client>> clients_;
   uint64_t client_ids_ = 0;

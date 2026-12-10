@@ -60,6 +60,7 @@ static uint32_t g_on_screen_seq;
 static uint32_t g_frame_width, g_frame_height;  // of the frame on the screen
 static struct Buffer g_buffers[kBuffers];
 static int g_started;
+static char g_socket_name[sizeof(((struct sockaddr_un*)0)->sun_path)] = IDROID_DISPLAY_LINK_NAME;
 static float g_rate;      // the pictures a second the layer gets at most (0: not said)
 static float g_rate_set;  // what the layer was last told
 
@@ -257,27 +258,73 @@ static void serve(int fd) {
 
 static void* listen_main(void* arg) {
   (void)arg;
+  char sock_name[sizeof(g_socket_name)];
+  pthread_mutex_lock(&g_lock);
+  memcpy(sock_name, g_socket_name, sizeof sock_name);
+  pthread_mutex_unlock(&g_lock);
+  sock_name[sizeof(sock_name) - 1] = '\0';
+  if (sock_name[0] == '\0') {
+    static const char kDefault[] = IDROID_DISPLAY_LINK_NAME;
+    memcpy(sock_name, kDefault, sizeof kDefault);
+  }
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  const size_t n = strlen(sock_name);
+  if (n == 0 || 1 + n > sizeof sa.sun_path) {
+    LOGI("display link: invalid socket name");
+    return NULL;
+  }
+  memcpy(sa.sun_path + 1, sock_name, n);
   int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (ls < 0 || bind(ls, (struct sockaddr*)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n)) != 0 ||
       listen(ls, 1) != 0) {
-    LOGI("display link: cannot listen: %s", strerror(errno));
+    LOGI("display link: cannot listen on @%s: %s", sock_name, strerror(errno));
     if (ls >= 0) close(ls);
     return NULL;
   }
+  LOGI("display link: listening on @%s", sock_name);
   for (;;) {
     int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
       break;
     }
+    struct ucred cred = {-1, (uid_t)-1, (gid_t)-1};
+    socklen_t cred_len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred_len != sizeof cred || cred.uid != getuid()) {
+      LOGI("display link: rejected peer uid=%u (expected %u)", (unsigned)cred.uid, (unsigned)getuid());
+      close(fd);
+      continue;
+    }
     serve(fd);
   }
   close(ls);
   return NULL;
+}
+
+// Sets the abstract AF_UNIX socket name used by listen_main(); call before setSurface().
+JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSocketName(JNIEnv* env, jclass cls, jstring name) {
+  (void)cls;
+  const char* utf = name ? (*env)->GetStringUTFChars(env, name, NULL) : NULL;
+  const char* s = utf;
+  if (s && s[0] == '@') ++s;
+  pthread_mutex_lock(&g_lock);
+  if (!g_started) {
+    if (s && s[0] != '\0') {
+      size_t len = strlen(s);
+      if (len < sizeof(g_socket_name)) {
+        memcpy(g_socket_name, s, len + 1);
+      } else {
+        LOGI("display link: socket name too long (%zu), keeping @%s", len, g_socket_name);
+      }
+    } else {
+      static const char kDefault[] = IDROID_DISPLAY_LINK_NAME;
+      memcpy(g_socket_name, kDefault, sizeof kDefault);
+    }
+  }
+  pthread_mutex_unlock(&g_lock);
+  if (utf) (*env)->ReleaseStringUTFChars(env, name, utf);
 }
 
 // The surface the layer lies on (null: none), from the panel's view.

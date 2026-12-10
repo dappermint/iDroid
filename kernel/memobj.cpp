@@ -27,14 +27,16 @@ namespace idroid::memobj {
 namespace {
 
 // An entry (a VM object, in XNU's terms) lives while a port names it or a process has it
-// mapped. Ports are counted here; mappings are not (they end with munmap and with a
-// process's death), so entries no port names are looked for in the processes' maps from
-// time to time and the unmapped ones freed (collect()).
+// mapped. Both port refs (`ports`) and live LocalMap refs (`maps`) are tracked atomically
+// so munmap / exec / process exit unlink and free backing files deterministically; collect()
+// remains as a safety-net fallback for SIGKILLed processes whose exit hook never ran.
 struct Entry {
   bool used;
   bool immutable;  // true => CoW snapshot (VM_COPY / vm_copy); clients always map MAP_PRIVATE
   int32_t owner;   // host pid of the process that made it
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
+  int32_t maps;    // live LocalMap references across processes (atomic)
+  uint32_t gen;    // monotonically bumped per slot reuse (guards against ABA on free/fork)
   uint64_t size;
 };
 
@@ -57,6 +59,7 @@ Table* g;
 struct LocalMap {
   uint64_t lo, hi;
   int entry_id;       // > 0: mem-<entry_id>; 0: transient write-guard during snapshot copy
+  uint32_t entry_gen; // Entry::gen when this LocalMap was recorded
   uint64_t file_off;  // offset into mem-<entry_id>
   int orig_prot;      // logical guest protection
   bool cow_ro;        // true => host mapping is write-protected (orig_prot & ~PROT_WRITE)
@@ -67,6 +70,7 @@ struct LocalMap {
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
+bool g_fork_bumped = false;
 std::atomic_flag g_local_lock = ATOMIC_FLAG_INIT;
 std::atomic<uint32_t> g_local_count{0};
 std::atomic<uint32_t> g_cow_count{0};
@@ -76,16 +80,63 @@ struct LocalGuard {
   ~LocalGuard() { g_local_lock.clear(std::memory_order_release); }
 };
 
-inline void erase_slot_locked(int i) {
+struct UnmapList {
+  static constexpr int kMax = 32;
+  struct Item {
+    int id;
+    uint32_t gen;
+  };
+  Item items[kMax];
+  int n = 0;
+  void add(int id, uint32_t gen) {
+    for (int i = 0; i < n; ++i)
+      if (items[i].id == id && items[i].gen == gen) return;
+    if (n < kMax) items[n++] = {id, gen};
+  }
+};
+
+void free_entry(int i);
+
+void flush_freed(const UnmapList& freed) {
+  if (!freed.n || !g) return;
+  shm::Hold h(g->lock);
+  for (int k = 0; k < freed.n; ++k) {
+    int id = freed.items[k].id;
+    if (id <= 0 || id >= kEntries) continue;
+    Entry& e = g->entries[id];
+    if (e.used && e.gen == freed.items[k].gen &&
+        __atomic_load_n(&e.ports, __ATOMIC_ACQUIRE) <= 0 &&
+        __atomic_load_n(&e.maps, __ATOMIC_ACQUIRE) <= 0) {
+      free_entry(id);
+    }
+  }
+}
+
+void try_free_entry(int id, uint32_t gen) {
+  UnmapList u;
+  u.add(id, gen);
+  flush_freed(u);
+}
+
+inline void erase_slot_locked(int i, UnmapList* freed = nullptr) {
   if (i < 0 || i >= g_local_used) return;
+  int eid = g_local[i].entry_id;
+  uint32_t egen = g_local[i].entry_gen;
   if (g_local[i].cow_ro) g_cow_count.fetch_sub(1, std::memory_order_relaxed);
   --g_local_used;
   if (i < g_local_used) g_local[i] = g_local[g_local_used];
   g_local[g_local_used] = {};
   g_local_count.store(static_cast<uint32_t>(g_local_used), std::memory_order_relaxed);
+  if (eid > 0 && g && eid < kEntries &&
+      __atomic_load_n(&g->entries[eid].gen, __ATOMIC_ACQUIRE) == egen) {
+    int32_t rem = __atomic_sub_fetch(&g->entries[eid].maps, 1, __ATOMIC_ACQ_REL);
+    if (rem <= 0 && __atomic_load_n(&g->entries[eid].ports, __ATOMIC_ACQUIRE) <= 0 && freed) {
+      freed->add(eid, egen);
+    }
+  }
 }
 
-bool insert_slot_locked(const LocalMap& m) {
+bool insert_slot_locked(const LocalMap& m, UnmapList* freed = nullptr) {
   if (g_local_used >= kLocalMaps) {
     // Evict a non-write-protected entry (safe: only loses fast-path reuse hint).
     int victim = -1;
@@ -96,25 +147,28 @@ bool insert_slot_locked(const LocalMap& m) {
       }
     }
     if (victim < 0) return false;
-    erase_slot_locked(victim);
+    erase_slot_locked(victim, freed);
   }
   g_local[g_local_used++] = m;
   g_local_count.store(static_cast<uint32_t>(g_local_used), std::memory_order_relaxed);
   if (m.cow_ro) g_cow_count.fetch_add(1, std::memory_order_relaxed);
+  if (m.entry_id > 0 && g && m.entry_id < kEntries) {
+    __atomic_add_fetch(&g->entries[m.entry_id].maps, 1, __ATOMIC_ACQ_REL);
+  }
   return true;
 }
 
 // Removes or splits any LocalMap overlapping [lo, hi). If splitting a cow_ro entry cannot
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
 // is ever left write-protected without a LocalMap entry.
-void remove_overlap_locked(uint64_t lo, uint64_t hi) {
+void remove_overlap_locked(uint64_t lo, uint64_t hi, UnmapList* freed = nullptr) {
   if (hi <= lo || g_local_used == 0) return;
   for (int i = g_local_used - 1; i >= 0; --i) {
     if (i >= g_local_used) continue;
     LocalMap& m = g_local[i];
     if (m.hi <= lo || m.lo >= hi) continue;
     if (lo <= m.lo && hi >= m.hi) {
-      erase_slot_locked(i);
+      erase_slot_locked(i, freed);
     } else if (lo <= m.lo) {
       uint64_t delta = hi - m.lo;
       m.lo = hi;
@@ -126,10 +180,34 @@ void remove_overlap_locked(uint64_t lo, uint64_t hi) {
       right.lo = hi;
       right.file_off += (hi - m.lo);
       m.hi = lo;
-      if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
+      if (!insert_slot_locked(right, freed) && right.cow_ro && (right.orig_prot & PROT_WRITE)) {
         mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
       }
     }
+  }
+}
+
+void release_all_local(bool reset_spinlock) {
+  if (reset_spinlock) {
+    g_fork_bumped = false;
+    g_local_lock.clear(std::memory_order_relaxed);
+  } else if (g_local_count.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  while (true) {
+    UnmapList freed;
+    bool done = false;
+    {
+      LocalGuard lg;
+      int batch = 0;
+      while (g_local_used > 0 && batch < UnmapList::kMax) {
+        erase_slot_locked(g_local_used - 1, &freed);
+        ++batch;
+      }
+      if (g_local_used == 0) done = true;
+    }
+    flush_freed(freed);
+    if (done) break;
   }
 }
 
@@ -163,24 +241,45 @@ int fd_for(int i, bool rdonly = false) {
   return fd;
 }
 
+thread_local char g_maps_chunk[64 << 10];
+thread_local char g_maps_line[1024];
+
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
-// Lock held.
+// Lock held. Preserves Entry::gen so stale handles detect slot reuse.
 void free_entry(int i) {
   char p[path::kMax + 64];
   file_of(i, p, sizeof p);
   unlink(p);
-  g->entries[i].used = false;
+  Entry& e = g->entries[i];
+  e.used = false;
+  __atomic_store_n(&e.ports, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&e.maps, 0, __ATOMIC_RELEASE);
   g->used--;
 }
 
-// Frees the entries that no port names and no process maps. Lock held.
+// Fast in-memory sweep of entries whose port count and mapping count have both hit 0
+// (e.g., port_gone() ran after munmap, or on_write_fault() dropped the last mapping ref).
+// Lock held; zero /proc I/O.
+int reclaim_unreferenced_locked() {
+  int freed = 0;
+  for (int i = 1; i < kEntries; ++i) {
+    Entry& e = g->entries[i];
+    if (e.used && __atomic_load_n(&e.ports, __ATOMIC_ACQUIRE) <= 0 &&
+        __atomic_load_n(&e.maps, __ATOMIC_ACQUIRE) <= 0) {
+      free_entry(i);
+      ++freed;
+    }
+  }
+  return freed;
+}
+
+// Safety-net fallback for SIGKILLed processes whose exit hook never ran: scans live
+// processes' /proc/<pid>/maps and reclaims unmapped entries (resetting leaked map counts).
+// Lock held.
 void collect() {
-  static bool mapped[kEntries];
-  memset(mapped, 0, sizeof mapped);
+  bool mapped[kEntries] = {};
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
-  static thread_local char chunk[64 << 10];
-  static thread_local char line[1024];
   bool complete = true;
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
@@ -193,23 +292,23 @@ void collect() {
     }
     size_t ll = 0;
     ssize_t got;
-    while ((got = read(fd, chunk, sizeof chunk)) > 0) {
+    while ((got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0) {
       for (ssize_t j = 0; j < got; ++j) {
-        if (chunk[j] != '\n') {
-          if (ll < sizeof line - 1) line[ll++] = chunk[j];
+        if (g_maps_chunk[j] != '\n') {
+          if (ll < sizeof g_maps_line - 1) g_maps_line[ll++] = g_maps_chunk[j];
           continue;
         }
-        line[ll] = 0;
+        g_maps_line[ll] = 0;
         ll = 0;
-        if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
+        if (const char* m = strstr(g_maps_line, "/.ikernel-shm/mem-")) {
           int id = atoi(m + strlen("/.ikernel-shm/mem-"));
           if (id > 0 && id < kEntries) mapped[id] = true;
         }
       }
     }
     if (ll > 0) {
-      line[ll] = 0;
-      if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
+      g_maps_line[ll] = 0;
+      if (const char* m = strstr(g_maps_line, "/.ikernel-shm/mem-")) {
         int id = atoi(m + strlen("/.ikernel-shm/mem-"));
         if (id > 0 && id < kEntries) mapped[id] = true;
       }
@@ -220,6 +319,7 @@ void collect() {
   if (complete)
     for (int i = 1; i < kEntries; ++i)
       if (g->entries[i].used && __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+        __atomic_store_n(&g->entries[i].maps, 0, __ATOMIC_RELEASE);
         free_entry(i);
         ++freed;
       }
@@ -230,31 +330,49 @@ void collect() {
 }
 
 // One more port names entry i. False if there is no such entry (any more).
-bool retain(int i, bool* is_immutable = nullptr) {
+bool retain(int i, bool* is_immutable = nullptr, uint32_t* gen_out = nullptr, uint64_t* size_out = nullptr) {
   shm::Hold h(g->lock);
   if (i <= 0 || i >= kEntries || !g->entries[i].used) return false;
   __atomic_add_fetch(&g->entries[i].ports, 1, __ATOMIC_ACQ_REL);
   if (is_immutable) *is_immutable = g->entries[i].immutable;
+  if (gen_out) *gen_out = g->entries[i].gen;
+  if (size_out) *size_out = g->entries[i].size;
   return true;
 }
 
 uint32_t port_for(int i) { return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i)); }
 
-int new_backing(uint64_t len, int* index, bool immutable) {
+int new_backing(uint64_t len, int* index, bool immutable, uint32_t* gen_out = nullptr) {
   int idx;
+  uint32_t gen = 0;
   {
     shm::Hold h(g->lock);
     if (g->collect_at == 0) g->collect_at = 1024;
-    if (g->used >= g->collect_at) collect();
+    if (g->used >= g->collect_at) {
+      reclaim_unreferenced_locked();
+      if (g->used >= g->collect_at) collect();
+    }
     idx = -1;
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len};
+          Entry& e = g->entries[i];
+          uint32_t next_gen = e.gen + 1;
+          if (!next_gen) next_gen = 1;
+          e.used = true;
+          e.immutable = immutable;
+          e.owner = static_cast<int32_t>(getpid());
+          __atomic_store_n(&e.ports, 1, __ATOMIC_RELEASE);
+          __atomic_store_n(&e.maps, 0, __ATOMIC_RELEASE);
+          __atomic_store_n(&e.gen, next_gen, __ATOMIC_RELEASE);
+          e.size = len;
+          gen = next_gen;
           idx = i;
           break;
         }
-      if (idx < 0 && pass == 0) collect();
+      if (idx < 0 && pass == 0) {
+        if (reclaim_unreferenced_locked() == 0) collect();
+      }
     }
     if (idx >= 0) g->used++;
   }
@@ -274,6 +392,7 @@ int new_backing(uint64_t len, int* index, bool immutable) {
     return -1;
   }
   *index = idx;
+  if (gen_out) *gen_out = gen;
   return fd;
 }
 
@@ -312,9 +431,6 @@ struct MapInfo {
   bool shared;
   char path[path::kMax];
 };
-
-thread_local char g_maps_chunk[64 << 10];
-thread_local char g_maps_line[1024];
 
 // Streams host mappings from the first one intersecting or following addr.
 template <typename Visit>
@@ -490,22 +606,28 @@ int copy_split_destination(uint64_t src, uint64_t size, uint64_t dst) {
 // write while snapshotting flips the guard off (via on_write_fault). Returns true if the
 // guard was installed and the range is now read-only.
 bool begin_cow_guard(uint64_t addr, uint64_t len, int orig_prot) {
-  LocalGuard lg;
-  remove_overlap_locked(addr, addr + len);
-  LocalMap m{addr, addr + len, 0, 0, orig_prot, true, false, true};
-  if (!insert_slot_locked(m)) return false;
-  if (orig_prot & PROT_WRITE) {
-    if (mprotect(reinterpret_cast<void*>(addr), len, orig_prot & ~PROT_WRITE) != 0) {
-      remove_overlap_locked(addr, addr + len);
-      return false;
+  UnmapList freed;
+  bool ok = false;
+  {
+    LocalGuard lg;
+    remove_overlap_locked(addr, addr + len, &freed);
+    LocalMap m{addr, addr + len, 0, 0, 0, orig_prot, true, false, true};
+    if (insert_slot_locked(m, &freed)) {
+      if (!(orig_prot & PROT_WRITE) ||
+          mprotect(reinterpret_cast<void*>(addr), len, orig_prot & ~PROT_WRITE) == 0) {
+        ok = true;
+      } else {
+        remove_overlap_locked(addr, addr + len, &freed);
+      }
     }
   }
-  return true;
+  flush_freed(freed);
+  return ok;
 }
 
 // Finalizes a cow_guard into a real MAP_PRIVATE | PROT_READ mapping on mem-<idx> if no
 // concurrent write invalidated the guard during the snapshot copy.
-void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_prot) {
+void commit_cow_guard(uint64_t addr, uint64_t len, int idx, uint32_t gen, int fd, int orig_prot) {
   LocalGuard lg;
   int slot = -1;
   for (int i = 0; i < g_local_used; ++i) {
@@ -523,8 +645,12 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
     return;
   }
   g_local[slot].entry_id = idx;
+  g_local[slot].entry_gen = gen;
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
+  if (idx > 0 && g && idx < kEntries) {
+    __atomic_add_fetch(&g->entries[idx].maps, 1, __ATOMIC_ACQ_REL);
+  }
 }
 
 void abort_cow_guard(uint64_t addr, uint64_t len) {
@@ -581,81 +707,156 @@ bool prepare_write(uint64_t addr, uint64_t len) {
   uint64_t hi = addr + len;
   if (hi < addr) return false;
   bool changed = false;
-  LocalGuard lg;
-  for (int i = g_local_used - 1; i >= 0; --i) {
-    LocalMap& m = g_local[i];
-    if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
-      uint64_t mlo = m.lo, mhi = m.hi;
-      int prot = m.orig_prot;
-      erase_slot_locked(i);
-      mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot);
-      changed = true;
+  UnmapList freed;
+  {
+    LocalGuard lg;
+    for (int i = g_local_used - 1; i >= 0; --i) {
+      LocalMap& m = g_local[i];
+      if (m.cow_ro && (m.orig_prot & PROT_WRITE) && m.lo < hi && m.hi > addr) {
+        uint64_t mlo = m.lo, mhi = m.hi;
+        int prot = m.orig_prot;
+        erase_slot_locked(i, &freed);
+        mprotect(reinterpret_cast<void*>(mlo), mhi - mlo, prot);
+        changed = true;
+      }
     }
   }
+  flush_freed(freed);
   return changed;
 }
 
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return;
-  LocalGuard lg;
-  remove_overlap_locked(addr, addr + len);
+  UnmapList freed;
+  {
+    LocalGuard lg;
+    remove_overlap_locked(addr, addr + len, &freed);
+  }
+  flush_freed(freed);
 }
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len || g_local_count.load(std::memory_order_relaxed) == 0) return;
   uint64_t lo = addr, hi = addr + len;
-  LocalGuard lg;
-  if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
-    // Becoming writable (may be dirtied without faulting) or unreadable: drop CoW/shared tracking.
-    remove_overlap_locked(lo, hi);
-    return;
-  }
-  // Remaining read-only (PROT_READ or PROT_READ|PROT_EXEC): keep cow_ro clean, update orig_prot.
-  for (int i = g_local_used - 1; i >= 0; --i) {
-    if (i >= g_local_used) continue;
-    LocalMap& m = g_local[i];
-    if (m.hi <= lo || m.lo >= hi) continue;
-    if (lo <= m.lo && hi >= m.hi) {
-      m.orig_prot = new_prot;
+  UnmapList freed;
+  {
+    LocalGuard lg;
+    if ((new_prot & PROT_WRITE) || !(new_prot & PROT_READ)) {
+      // Becoming writable (may be dirtied without faulting) or unreadable: drop CoW/shared tracking.
+      remove_overlap_locked(lo, hi, &freed);
     } else {
-      // Partial protect: remove and re-insert split pieces with updated orig_prot.
-      LocalMap orig = m;
-      erase_slot_locked(i);
-      if (orig.lo < lo) {
-        LocalMap left = orig;
-        left.hi = lo;
-        if (!insert_slot_locked(left) && left.cow_ro && (left.orig_prot & PROT_WRITE))
-          mprotect(reinterpret_cast<void*>(left.lo), left.hi - left.lo, left.orig_prot);
+      // Remaining read-only (PROT_READ or PROT_READ|PROT_EXEC): keep cow_ro clean, update orig_prot.
+      for (int i = g_local_used - 1; i >= 0; --i) {
+        if (i >= g_local_used) continue;
+        LocalMap& m = g_local[i];
+        if (m.hi <= lo || m.lo >= hi) continue;
+        if (lo <= m.lo && hi >= m.hi) {
+          m.orig_prot = new_prot;
+        } else {
+          // Partial protect: remove and re-insert split pieces with updated orig_prot.
+          LocalMap orig = m;
+          erase_slot_locked(i, &freed);
+          if (orig.lo < lo) {
+            LocalMap left = orig;
+            left.hi = lo;
+            if (!insert_slot_locked(left, &freed) && left.cow_ro && (left.orig_prot & PROT_WRITE))
+              mprotect(reinterpret_cast<void*>(left.lo), left.hi - left.lo, left.orig_prot);
+          }
+          LocalMap mid = orig;
+          mid.lo = std::max(orig.lo, lo);
+          mid.hi = std::min(orig.hi, hi);
+          mid.file_off += (mid.lo - orig.lo);
+          mid.orig_prot = new_prot;
+          insert_slot_locked(mid, &freed);
+          if (hi < orig.hi) {
+            LocalMap right = orig;
+            right.lo = hi;
+            right.file_off += (hi - orig.lo);
+            if (!insert_slot_locked(right, &freed) && right.cow_ro && (right.orig_prot & PROT_WRITE))
+              mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+          }
+        }
       }
-      LocalMap mid = orig;
-      mid.lo = std::max(orig.lo, lo);
-      mid.hi = std::min(orig.hi, hi);
-      mid.file_off += (mid.lo - orig.lo);
-      mid.orig_prot = new_prot;
-      insert_slot_locked(mid);
-      if (hi < orig.hi) {
-        LocalMap right = orig;
-        right.lo = hi;
-        right.file_off += (hi - orig.lo);
-        if (!insert_slot_locked(right) && right.cow_ro && (right.orig_prot & PROT_WRITE))
-          mprotect(reinterpret_cast<void*>(right.lo), right.hi - right.lo, right.orig_prot);
+    }
+  }
+  flush_freed(freed);
+}
+
+void reset_local() {
+  // Called during exec (single-threaded): clear the spinlock in case another thread held
+  // it when fork()/kill_others() ran, then release every local mapping ref.
+  release_all_local(/*reset_spinlock=*/true);
+}
+
+void reset_lock_after_fork() {
+  g_local_lock.clear(std::memory_order_relaxed);
+}
+
+void on_fork_prepare() {
+  while (g_local_lock.test_and_set(std::memory_order_acquire)) {}
+  if (g && g_local_used > 0) {
+    for (int i = 0; i < g_local_used; ++i) {
+      int eid = g_local[i].entry_id;
+      if (eid > 0 && eid < kEntries &&
+          __atomic_load_n(&g->entries[eid].gen, __ATOMIC_ACQUIRE) == g_local[i].entry_gen) {
+        __atomic_add_fetch(&g->entries[eid].maps, 1, __ATOMIC_ACQ_REL);
+      }
+    }
+    g_fork_bumped = true;
+  }
+}
+
+void on_fork_parent(bool ok) {
+  UnmapList freed;
+  if (!ok && g_fork_bumped && g) {
+    for (int i = 0; i < g_local_used; ++i) {
+      int eid = g_local[i].entry_id;
+      uint32_t egen = g_local[i].entry_gen;
+      if (eid > 0 && eid < kEntries &&
+          __atomic_load_n(&g->entries[eid].gen, __ATOMIC_ACQUIRE) == egen) {
+        int32_t rem = __atomic_sub_fetch(&g->entries[eid].maps, 1, __ATOMIC_ACQ_REL);
+        if (rem <= 0 && __atomic_load_n(&g->entries[eid].ports, __ATOMIC_ACQUIRE) <= 0)
+          freed.add(eid, egen);
+      }
+    }
+  }
+  g_fork_bumped = false;
+  g_local_lock.clear(std::memory_order_release);
+  flush_freed(freed);
+}
+
+void on_fork_child() {
+  bool already_bumped = g_fork_bumped;
+  g_fork_bumped = false;
+  g_local_lock.clear(std::memory_order_relaxed);
+  if (!already_bumped && g && g_local_used > 0) {
+    for (int i = 0; i < g_local_used; ++i) {
+      int eid = g_local[i].entry_id;
+      if (eid > 0 && eid < kEntries) {
+        if (__atomic_load_n(&g->entries[eid].gen, __ATOMIC_ACQUIRE) == g_local[i].entry_gen) {
+          __atomic_add_fetch(&g->entries[eid].maps, 1, __ATOMIC_ACQ_REL);
+        } else {
+          g_local[i].entry_id = 0;
+          g_local[i].entry_gen = 0;
+        }
       }
     }
   }
 }
 
-void reset_local() {
-  // Called during exec (single-threaded after fork): clear the spinlock directly in case
-  // another parent thread held it at the moment of fork(), matching vm::reset().
+void discard_local_after_fork() {
+  g_fork_bumped = false;
   g_local_lock.clear(std::memory_order_relaxed);
-  memset(g_local, 0, sizeof g_local);
+  int used = g_local_used;
+  if (used > kLocalMaps) used = kLocalMaps;
+  if (used > 0) memset(g_local, 0, sizeof(LocalMap) * static_cast<size_t>(used));
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);
 }
 
-void reset_lock_after_fork() {
-  g_local_lock.clear(std::memory_order_relaxed);
+void on_process_exit() {
+  release_all_local(/*reset_spinlock=*/false);
 }
 
 int logical_prot(uint64_t addr, int host_prot) {
@@ -691,28 +892,31 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   LocalMap sm;
   if (find_local_covering(src, size, &sm) && sm.cow_ro && sm.immutable) {
     bool imm = false;
-    if (retain(sm.entry_id, &imm) && imm) {
+    uint32_t sgen = 0;
+    if (retain(sm.entry_id, &imm, &sgen) && imm && sgen == sm.entry_gen) {
       int fd = fd_for(sm.entry_id, /*rdonly=*/true);
       if (fd >= 0) {
         uint64_t foff = sm.file_off + (src - sm.lo);
         bool mapped_ok = false;
+        UnmapList freed;
         {
           LocalGuard lg;
-          remove_overlap_locked(dst, dst + size);
-          LocalMap dm{dst, dst + size, sm.entry_id, foff, PROT_READ | PROT_WRITE, true, false, true};
-          if (insert_slot_locked(dm)) {
+          remove_overlap_locked(dst, dst + size, &freed);
+          LocalMap dm{dst, dst + size, sm.entry_id, sgen, foff, PROT_READ | PROT_WRITE, true, false, true};
+          if (insert_slot_locked(dm, &freed)) {
             vm::note_ro_cache_write(dst, size);
             void* r = mmap(reinterpret_cast<void*>(dst), size, PROT_READ, MAP_PRIVATE | MAP_FIXED,
                            fd, static_cast<off_t>(foff));
             if (r != MAP_FAILED) {
               mapped_ok = true;
             } else {
-              remove_overlap_locked(dst, dst + size);
+              remove_overlap_locked(dst, dst + size, &freed);
             }
           }
         }
         close(fd);
         port_gone(static_cast<uint64_t>(sm.entry_id));
+        flush_freed(freed);
         if (mapped_ok) {
           ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
@@ -721,6 +925,8 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
       } else {
         port_gone(static_cast<uint64_t>(sm.entry_id));
       }
+    } else if (sgen) {
+      port_gone(static_cast<uint64_t>(sm.entry_id));
     }
   }
 
@@ -729,7 +935,8 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   MapInfo mi;
   if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
     int idx = -1;
-    int fd = new_backing(size, &idx, /*immutable=*/true);
+    uint32_t gen = 0;
+    int fd = new_backing(size, &idx, /*immutable=*/true, &gen);
     if (fd >= 0) {
       bool guarded = !mi.shared && begin_cow_guard(src, size, mi.prot);
       void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -737,25 +944,28 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         safe_copy_from_guest(tmp, src, size, idx);
         munmap(tmp, size);
 
-        if (guarded) commit_cow_guard(src, size, idx, fd, mi.prot);
+        if (guarded) commit_cow_guard(src, size, idx, gen, fd, mi.prot);
 
         bool dst_ok = false;
+        UnmapList freed;
         {
           LocalGuard lg;
-          remove_overlap_locked(dst, dst + size);
-          LocalMap dm{dst, dst + size, idx, 0, PROT_READ | PROT_WRITE, true, false, true};
-          if (insert_slot_locked(dm)) {
+          remove_overlap_locked(dst, dst + size, &freed);
+          LocalMap dm{dst, dst + size, idx, gen, 0, PROT_READ | PROT_WRITE, true, false, true};
+          if (insert_slot_locked(dm, &freed)) {
             vm::note_ro_cache_write(dst, size);
             void* r = mmap(reinterpret_cast<void*>(dst), size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
             if (r != MAP_FAILED) {
               dst_ok = true;
             } else {
-              remove_overlap_locked(dst, dst + size);
+              remove_overlap_locked(dst, dst + size, &freed);
             }
           }
         }
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
+        if (!dst_ok) freed.add(idx, gen);
+        flush_freed(freed);
         if (dst_ok) {
           ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
                (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, idx);
@@ -765,6 +975,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         if (guarded) abort_cow_guard(src, size);
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
+        try_free_entry(idx, gen);
       }
     }
   }
@@ -799,20 +1010,28 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     if (find_local_covering(addr, len, &lm) && lm.lo == addr && lm.file_off == 0) {
       if (want_copy && lm.cow_ro && lm.immutable) {
         bool imm = false;
-        if (retain(lm.entry_id, &imm) && imm) {
-          *size = len;
-          *name = port_for(lm.entry_id);
-          ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d",
-               (unsigned long long)offset, lm.entry_id);
-          return 0;
+        uint32_t lgen = 0;
+        if (retain(lm.entry_id, &imm, &lgen)) {
+          if (imm && lgen == lm.entry_gen) {
+            *size = len;
+            *name = port_for(lm.entry_id);
+            ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d",
+                 (unsigned long long)offset, lm.entry_id);
+            return 0;
+          }
+          port_gone(static_cast<uint64_t>(lm.entry_id));
         }
       } else if (!want_copy && lm.shared && !lm.immutable) {
         bool imm = false;
-        if (retain(lm.entry_id, &imm) && !imm) {
-          *size = len;
-          *name = port_for(lm.entry_id);
-          ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, lm.entry_id);
-          return 0;
+        uint32_t lgen = 0;
+        if (retain(lm.entry_id, &imm, &lgen)) {
+          if (!imm && lgen == lm.entry_gen) {
+            *size = len;
+            *name = port_for(lm.entry_id);
+            ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, lm.entry_id);
+            return 0;
+          }
+          port_gone(static_cast<uint64_t>(lm.entry_id));
         }
       }
     }
@@ -834,7 +1053,8 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   }
 
   int idx = -1;
-  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy);
+  uint32_t gen = 0;
+  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy, &gen);
   if (fd < 0) return 6;  // KERN_RESOURCE_SHORTAGE
 
   if (!named_create) {
@@ -855,29 +1075,38 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       if (guarded) abort_cow_guard(addr, len);
       close(fd);
       port_gone(static_cast<uint64_t>(idx));
+      try_free_entry(idx, gen);
       return 6;
     }
     safe_copy_from_guest(tmp, addr, len, idx);
     munmap(tmp, len);
 
     if (want_copy) {
-      if (guarded) commit_cow_guard(addr, len, idx, fd, orig_prot);
+      if (guarded) commit_cow_guard(addr, len, idx, gen, fd, orig_prot);
     } else {
       // Shared extract (VM_SHARE or plain named entry): replace owner's mapping with MAP_SHARED
       // so both sides see the same pages, and record it in LocalMap.
       vm::note_ro_cache_write(addr, len);
+      UnmapList freed;
       {
         LocalGuard lg;
-        remove_overlap_locked(addr, addr + len);
+        remove_overlap_locked(addr, addr + len, &freed);
       }
+      flush_freed(freed);
       if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
                MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
         close(fd);
         port_gone(static_cast<uint64_t>(idx));
+        try_free_entry(idx, gen);
         return 1;
       }
-      LocalGuard lg;
-      insert_slot_locked({addr, addr + len, idx, 0, PROT_READ | PROT_WRITE, false, true, false});
+      UnmapList evict_freed;
+      {
+        LocalGuard lg;
+        insert_slot_locked({addr, addr + len, idx, gen, 0, PROT_READ | PROT_WRITE, false, true, false},
+                           &evict_freed);
+      }
+      flush_freed(evict_freed);
     }
   }
 
@@ -892,19 +1121,22 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot) {
   ensure_table();
-  Entry e{};
-  {
-    shm::Hold h(g->lock);
-    if (index == 0 || index >= kEntries) return 4;
-    e = g->entries[index];
-  }
-  if (!e.used) return 4;
-  if (!size) size = e.size > offset ? e.size - offset : 0;
+  bool immutable = false;
+  uint32_t gen = 0;
+  uint64_t esize = 0;
+  if (index == 0 || index >= kEntries ||
+      !retain(static_cast<int>(index), &immutable, &gen, &esize))
+    return 4;
+  struct PortRef {
+    uint64_t idx;
+    ~PortRef() { port_gone(idx); }
+  } port_ref{index};
+  if (!size) size = esize > offset ? esize - offset : 0;
   uint64_t len = vm::round_up(size);
   if (!len) return 4;
 
-  const bool use_private = copy || e.immutable;
-  const bool need_grow = offset + len > e.size;
+  const bool use_private = copy || immutable;
+  const bool need_grow = offset + len > esize;
   int fd = fd_for(static_cast<int>(index), /*rdonly=*/use_private && !need_grow);
   if (fd < 0) return 4;
   // The mapping may reach past the object's end (rounded sizes, offsets into it): grow
@@ -922,14 +1154,19 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
   // LocalMap so immediate client `mach_vm_copy` (e.g. CSStore moving into a tagged heap
   // range) stays zero-copy; any guest write transparently unprotects via on_write_fault().
-  bool track_cow = e.immutable && len >= kCowMinSize && (prot & PROT_READ);
+  bool track_cow = immutable && len >= kCowMinSize && (prot & PROT_READ);
   int map_prot = track_cow ? (prot & ~PROT_WRITE) : prot;
   bool tracked = false;
   if (track_cow) {
-    LocalGuard lg;
-    remove_overlap_locked(addr, addr + len);
-    tracked = insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, true, false, true});
-    if (!tracked) map_prot = prot;
+    UnmapList freed;
+    {
+      LocalGuard lg;
+      remove_overlap_locked(addr, addr + len, &freed);
+      tracked = insert_slot_locked({addr, addr + len, static_cast<int>(index), gen, offset, prot, true, false, true},
+                                   &freed);
+      if (!tracked) map_prot = prot;
+    }
+    flush_freed(freed);
   }
   void* r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(offset));
@@ -940,13 +1177,17 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     return 3;
   }
   if (!tracked) {
-    LocalGuard lg;
-    remove_overlap_locked(addr, addr + len);
-    if (!use_private) {
-      insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, false, true, false});
-    } else if (e.immutable && !(prot & PROT_WRITE)) {
-      insert_slot_locked({addr, addr + len, static_cast<int>(index), offset, prot, true, false, true});
+    UnmapList freed;
+    {
+      LocalGuard lg;
+      remove_overlap_locked(addr, addr + len, &freed);
+      if (!use_private) {
+        insert_slot_locked({addr, addr + len, static_cast<int>(index), gen, offset, prot, false, true, false}, &freed);
+      } else if (immutable && !(prot & PROT_WRITE)) {
+        insert_slot_locked({addr, addr + len, static_cast<int>(index), gen, offset, prot, true, false, true}, &freed);
+      }
     }
+    flush_freed(freed);
   }
   *addr_io = addr;
   ILOG(kVm, "map memory entry %llu at %#llx+%#llx", (unsigned long long)index, (unsigned long long)addr,

@@ -59,15 +59,27 @@ static int carry(int from, int to) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    fprintf(stderr, "usage: %s FD\n", argv[0]);
+  const char* sock_name = IDROID_DISPLAY_LINK_NAME;
+  int fd_arg = 1;
+  if (argc >= 4 && strcmp(argv[1], "--socket") == 0) {
+    sock_name = argv[2];
+    fd_arg = 3;
+  } else if (argc >= 3) {
+    sock_name = argv[2];
+  } else if (argc < 2) {
+    fprintf(stderr, "usage: %s [--socket NAME] FD [NAME]\n", argv[0]);
     return 2;
   }
-  int host = atoi(argv[1]);
+  if (sock_name[0] == '@') ++sock_name;
+  int host = atoi(argv[fd_arg]);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
-  const size_t n = strlen(IDROID_DISPLAY_LINK_NAME);
-  memcpy(sa.sun_path + 1, IDROID_DISPLAY_LINK_NAME, n);
+  const size_t n = strlen(sock_name);
+  if (n == 0 || 1 + n > sizeof sa.sun_path) {
+    fprintf(stderr, "display relay: invalid socket name\n");
+    return 2;
+  }
+  memcpy(sa.sun_path + 1, sock_name, n);
   const socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
   for (;;) {  // until the app is there, for as long as the host is
     int app = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);

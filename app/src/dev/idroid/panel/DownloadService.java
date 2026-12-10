@@ -23,7 +23,8 @@ import android.os.PowerManager;
  * screen is off: they take a while.
  */
 public final class DownloadService extends Service {
-    static final String START = "dev.idroid.panel.download.START", PAUSE = "dev.idroid.panel.download.PAUSE";
+    static final String START = BuildConfig.PACKAGE_ID + ".download.START",
+            PAUSE = BuildConfig.PACKAGE_ID + ".download.PAUSE";
     private static final String CHANNEL = "download";
     private static final int NOTIFICATION = 1;
 

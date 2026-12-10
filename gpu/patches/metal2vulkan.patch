@@ -38,6 +38,39 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..a66c18626d2132c10c705b6954e0fbf7
  ### Quad control
  
  A fragment function whose group operations read, combine or count other lanes has one form: its
+diff --git i/crates/metal2vulkan-runtime/src/alias.rs w/crates/metal2vulkan-runtime/src/alias.rs
+index 2826f493e6d9dbe7c9a3536a4f21047661818c37..24811995c5ee295907f4cc71d95e5c103c4eb2a6 100644
+--- i/crates/metal2vulkan-runtime/src/alias.rs
++++ w/crates/metal2vulkan-runtime/src/alias.rs
+@@ -478,6 +478,28 @@ impl Marks {
+         }
+         moves
+     }
++
++    /// Records full-image overwrites of linked heap textures whose own command unconditionally
++    /// transitions their entire image from `VK_IMAGE_LAYOUT_UNDEFINED` in place (for example, a
++    /// `Clear` / `DontCare` full-area render pass attachment): no segment split and no `lead`
++    /// command buffer in [`stage`] are needed, because the in-place `UNDEFINED -> layout` barrier
++    /// runs after all earlier commands in the segment; the write is still recorded in
++    /// `part.writes` so [`stage`] clears `unmoved`/`stale` on each placement and marks its
++    /// overlapping alias textures stale.
++    pub(crate) fn overwritten(&mut self, places: &[&Arc<Placement>], part: &mut Aliased) {
++        for place in places {
++            if self.state(place) != State::Fresh {
++                self.mark(place.key(), || Arc::downgrade(place)).state = State::Fresh;
++                for link in lock(&place.links).textures.iter() {
++                    let key = link.place.as_ptr() as usize;
++                    self.mark(key, || link.place.clone()).state = State::Stale;
++                }
++                part.writes.push(Arc::clone(place));
++            }
++            let mark = self.mark(place.key(), || Arc::downgrade(place));
++            mark.used = true;
++        }
++    }
+ }
+ 
+ /// A segment's part: the checks at its head, each with whether a write added it (else a first
 diff --git i/crates/metal2vulkan-runtime/src/blit.rs w/crates/metal2vulkan-runtime/src/blit.rs
 index 7425666788532998c67a50129adf63e250d3d623..2d5e593d366f6cd90d4202e090a2817b921b0628 100644
 --- i/crates/metal2vulkan-runtime/src/blit.rs
@@ -232,8 +265,25 @@ index a4b510afd6e73bde83b9c8b1375d338b150075ef..22d59d253a74399a11a6c8418bdfdfcb
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          counters.read_cache_data();
          // SAFETY: the cache is the device's.
+diff --git i/crates/metal2vulkan-runtime/src/capture.rs w/crates/metal2vulkan-runtime/src/capture.rs
+index 602379137c1cafcc0411e613c8992f6691d30f07..03141a9dbc683556533e7dcbee8c220afd0bd2ea 100644
+--- i/crates/metal2vulkan-runtime/src/capture.rs
++++ w/crates/metal2vulkan-runtime/src/capture.rs
+@@ -396,6 +396,12 @@ impl CopyIn {
+         })
+     }
+ 
++    /// Duplicated dma-buf sync fds of any non-coherent Android dma-buf blocks this copy-in reads.
++    #[cfg(unix)]
++    pub(crate) fn dma_buf_sync_fds(&self) -> impl Iterator<Item = &Arc<std::os::fd::OwnedFd>> + '_ {
++        (self.modified.iter()).flat_map(|modified| modified.cpu.dma_buf_sync.iter())
++    }
++
+     /// Gives its recorder back and drops what it holds, and its pair of timestamp queries, read
+     /// where its submission completed (`end`, [`times::retire_own`]): once what took it retired,
+     /// or ended at a loss, or where it never went. Answers its two timestamps where it completed
 diff --git i/crates/metal2vulkan-runtime/src/coherence.rs w/crates/metal2vulkan-runtime/src/coherence.rs
-index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad15388181b6f5 100644
+index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..00e5799d1f82c72feeb4e1f1a051d08b0ba2cae6 100644
 --- i/crates/metal2vulkan-runtime/src/coherence.rs
 +++ w/crates/metal2vulkan-runtime/src/coherence.rs
 @@ -34,8 +34,8 @@
@@ -247,7 +297,74 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad1538
  //! it, is neither flushed nor invalidated.
  //!
  //! Ranges are of the pool's Shared allocations and the runtime's own, which it maps whole,
-@@ -108,7 +108,7 @@ impl Range {
+@@ -56,8 +56,66 @@ use crate::device::{lock, Core};
+ use crate::memory::{Memory, MemoryClass};
+ use crate::times::host_time;
+ use ash::vk;
++#[cfg(unix)]
++use std::os::fd::{AsRawFd, OwnedFd};
+ use std::sync::{Arc, Mutex, Weak};
+ 
++/// Linux/Android `<linux/dma-buf.h>` `DMA_BUF_IOCTL_SYNC` = `_IOW('b', 0, struct dma_buf_sync)`.
++#[cfg(unix)]
++const DMA_BUF_IOCTL_SYNC: u32 = 0x4008_6200;
++#[cfg(unix)]
++const DMA_BUF_SYNC_READ: u64 = 1 << 0;
++#[cfg(unix)]
++const DMA_BUF_SYNC_WRITE: u64 = 2 << 0;
++#[cfg(unix)]
++const DMA_BUF_SYNC_RW: u64 = DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE;
++#[cfg(unix)]
++const DMA_BUF_SYNC_START: u64 = 0 << 2;
++#[cfg(unix)]
++const DMA_BUF_SYNC_END: u64 = 1 << 2;
++
++#[cfg(unix)]
++#[repr(C)]
++struct DmaBufSync {
++    flags: u64,
++}
++
++#[cfg(unix)]
++fn dma_buf_ioctl_sync(fd: &OwnedFd, flags: u64) {
++    let sync = DmaBufSync { flags };
++    loop {
++        // SAFETY: `fd` is an open dma-buf fd owned by `Arc<OwnedFd>`, and `sync` is a valid
++        // `struct dma_buf_sync` matching `_IOW('b', 0, u64)`.
++        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), DMA_BUF_IOCTL_SYNC as _, &sync) };
++        if rc == 0 {
++            return;
++        }
++        let err = std::io::Error::last_os_error().raw_os_error();
++        if err != Some(libc::EINTR) && err != Some(libc::EAGAIN) {
++            return;
++        }
++    }
++}
++
++/// Deduplicates `Arc<OwnedFd>` handles by allocation pointer so each dma-buf fd is synced once.
++#[cfg(unix)]
++pub(crate) fn dedup_dma_bufs(fds: &mut Vec<Arc<OwnedFd>>) {
++    if fds.len() <= 1 {
++        return;
++    }
++    fds.sort_unstable_by_key(|fd| Arc::as_ptr(fd) as usize);
++    fds.dedup_by(|a, b| Arc::ptr_eq(a, b));
++}
++
++#[cfg(unix)]
++fn push_dma_bufs(dst: &mut Vec<Arc<OwnedFd>>, src: &[Arc<OwnedFd>]) {
++    for fd in src {
++        if !dst.iter().any(|existing| Arc::ptr_eq(existing, fd)) {
++            dst.push(Arc::clone(fd));
++        }
++    }
++}
++
+ /// The most ranges a call names from an array on the stack; a call naming more collects them.
+ const ON_STACK: usize = 8;
+ 
+@@ -108,7 +166,7 @@ impl Range {
          )
      }
  
@@ -256,7 +373,27 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad1538
          self.end - self.start
      }
  
-@@ -202,21 +202,29 @@ impl Ranges {
+@@ -182,10 +240,18 @@ impl Recorded {
+ /// What a committed command buffer's commands reach of Shared memory, merged: every range, which
+ /// each submission that carries one of its segments flushes first, and those they may write,
+ /// which the host's sight of their progress settles first ([`Coherence::settle`]).
+-#[derive(Debug, Default, PartialEq, Eq)]
++#[derive(Debug, Default)]
+ pub(crate) struct Ranges {
+     pub(crate) reached: Vec<Range>,
+     pub(crate) written: Vec<Range>,
++    /// Duplicated dma-buf fds of non-coherent Android dma-buf imports reached by this command
++    /// buffer, synced for device access before submission (`DMA_BUF_IOCTL_SYNC`).
++    #[cfg(unix)]
++    pub(crate) reached_dma_bufs: Vec<Arc<OwnedFd>>,
++    /// Duplicated dma-buf fds of non-coherent Android dma-buf imports that may be written by this
++    /// command buffer, synced for host access on settle/retirement (`DMA_BUF_IOCTL_SYNC`).
++    #[cfg(unix)]
++    pub(crate) written_dma_bufs: Vec<Arc<OwnedFd>>,
+ }
+ 
+ impl Ranges {
+@@ -202,25 +268,69 @@ impl Ranges {
          use crate::buffer::BufferObject;
          use crate::texture::TextureObject;
          let mut written = writes.ranges.clone();
@@ -267,12 +404,25 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad1538
 +            .filter(|buffer| !buffer.is_host_tracked())
              .filter_map(|buffer| buffer.shared_range(atom))
              .collect();
++        #[cfg(unix)]
++        let mut dma_bufs: Vec<Arc<OwnedFd>> = Vec::new();
++        #[cfg(unix)]
++        for buffer in kept.buffers.iter() {
++            let (block, copy) = buffer.held();
++            if copy.is_none() && !block.dma_buf_sync.is_empty() {
++                push_dma_bufs(&mut dma_bufs, &block.dma_buf_sync);
++            }
++        }
 +        for block in blocks.iter() {
 +            if let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
 +                written.push(range);
 +                if !block.host_tracked {
 +                    reached.push(range);
 +                }
++            }
++            #[cfg(unix)]
++            if !block.dma_buf_sync.is_empty() {
++                push_dma_bufs(&mut dma_bufs, &block.dma_buf_sync);
 +            }
 +        }
          for texture in kept.textures.iter() {
@@ -285,16 +435,140 @@ index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..5c7daf909ecb2930739e80f05fad1538
 +            if !texture.is_host_tracked() {
 +                reached.extend(range);
 +            }
++            #[cfg(unix)]
++            {
++                let sync = texture.dma_buf_sync();
++                if !sync.is_empty() {
++                    push_dma_bufs(&mut dma_bufs, sync);
++                }
++            }
          }
 -        reached.extend_from_slice(&written);
 -        if reached.is_empty() {
 +        reached.extend_from_slice(&writes.ranges);
-+        if reached.is_empty() && written.is_empty() {
++        #[cfg(unix)]
++        let has_dma_bufs = !dma_bufs.is_empty();
++        #[cfg(not(unix))]
++        let has_dma_bufs = false;
++        if reached.is_empty() && written.is_empty() && !has_dma_bufs {
              return None;
          }
          merge(&mut reached);
+         merge(&mut written);
++        #[cfg(unix)]
++        {
++            dedup_dma_bufs(&mut dma_bufs);
++            let written_dma_bufs = dma_bufs.clone();
++            Some(Ranges {
++                reached,
++                written,
++                reached_dma_bufs: dma_bufs,
++                written_dma_bufs,
++            })
++        }
++        #[cfg(not(unix))]
+         Some(Ranges { reached, written })
+     }
+ }
+@@ -265,7 +375,11 @@ impl Coherence {
+     /// A command buffer committed with `ranges`: while it lives in flight, a shared event's signal
+     /// seen settles its written ranges. One that writes none is not held.
+     pub(crate) fn committed(&self, ranges: &Arc<Ranges>) {
+-        if ranges.written.is_empty() {
++        #[cfg(unix)]
++        let empty = ranges.written.is_empty() && ranges.written_dma_bufs.is_empty();
++        #[cfg(not(unix))]
++        let empty = ranges.written.is_empty();
++        if empty {
+             return;
+         }
+         let mut flight = lock(&self.flight);
+@@ -278,7 +392,11 @@ impl Coherence {
+     /// finishes first, as it runs under the same lock ([`signal_seen`](Self::signal_seen)), so
+     /// no call names memory a retired command buffer gave back.
+     pub(crate) fn retired(&self, ranges: &Arc<Ranges>) {
+-        if ranges.written.is_empty() {
++        #[cfg(unix)]
++        let empty = ranges.written.is_empty() && ranges.written_dma_bufs.is_empty();
++        #[cfg(not(unix))]
++        let empty = ranges.written.is_empty();
++        if empty {
+             return;
+         }
+         let mut flight = lock(&self.flight);
+@@ -292,11 +410,42 @@ impl Coherence {
+         let mut flight = lock(&self.flight);
+         flight.retain(|held| held.strong_count() > 0);
+         let mut ranges = Vec::new();
++        #[cfg(unix)]
++        let mut dma_bufs: Vec<Arc<OwnedFd>> = Vec::new();
+         for held in flight.iter().filter_map(Weak::upgrade) {
+             ranges.extend_from_slice(&held.written);
++            #[cfg(unix)]
++            if !held.written_dma_bufs.is_empty() {
++                push_dma_bufs(&mut dma_bufs, &held.written_dma_bufs);
++            }
+         }
+         merge(&mut ranges);
+         self.settle(core, Point::EventSeen, &ranges);
++        #[cfg(unix)]
++        if !dma_bufs.is_empty() {
++            dedup_dma_bufs(&mut dma_bufs);
++            self.settle_dma_bufs(&dma_bufs);
++        }
++    }
++
++    /// Ends CPU access (`DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW`) on imported Android dma-bufs before
++    /// GPU submission so dirty host cache lines are visible to the GPU.
++    #[cfg(unix)]
++    pub(crate) fn flush_dma_bufs(&self, fds: &[Arc<OwnedFd>]) {
++        for fd in fds {
++            dma_buf_ioctl_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW);
++        }
++    }
++
++    /// Cleans dirty host lines (`DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE`) then invalidates CPU
++    /// caches (`DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ`) on imported Android dma-bufs after GPU
++    /// completion so GPU writes are visible to the host without discarding unrelated host writes.
++    #[cfg(unix)]
++    pub(crate) fn settle_dma_bufs(&self, fds: &[Arc<OwnedFd>]) {
++        for fd in fds {
++            dma_buf_ioctl_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
++            dma_buf_ioctl_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++        }
+     }
+ 
+     /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
+@@ -388,3 +537,27 @@ pub(crate) enum Point {
+ fn bytes(ranges: &[Range]) -> u64 {
+     ranges.iter().map(|range| range.bytes()).sum()
+ }
++
++#[cfg(all(test, unix))]
++mod dma_buf_sync_tests {
++    use super::*;
++
++    #[test]
++    fn dma_buf_ioctl_sync_constant_matches_linux_uapi() {
++        // _IOW('b', 0, struct dma_buf_sync { u64 flags }) = (1 << 30) | (8 << 16) | ('b' << 8) | 0
++        let expected = (1u32 << 30) | ((std::mem::size_of::<DmaBufSync>() as u32) << 16) | ((b'b' as u32) << 8);
++        assert_eq!(DMA_BUF_IOCTL_SYNC, expected);
++        assert_eq!(DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ, 1);
++        assert_eq!(DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE, 6);
++        assert_eq!(DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW, 7);
++    }
++
++    #[test]
++    fn dedup_dma_bufs_collapses_duplicate_arc_handles() {
++        let f1 = Arc::new(OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null")));
++        let f2 = Arc::new(OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null")));
++        let mut list = vec![Arc::clone(&f1), Arc::clone(&f2), Arc::clone(&f1), Arc::clone(&f2)];
++        dedup_dma_bufs(&mut list);
++        assert_eq!(list.len(), 2);
++    }
++}
 diff --git i/crates/metal2vulkan-runtime/src/command.rs w/crates/metal2vulkan-runtime/src/command.rs
-index 2264105428cc67bdf82334234e35f8d3346d1af3..53aff5c3d9cfcd7fa81fdc801bfba57b5da11009 100644
+index 2264105428cc67bdf82334234e35f8d3346d1af3..b98067047e848f789eb3fbbf4ad0744f41a23cae 100644
 --- i/crates/metal2vulkan-runtime/src/command.rs
 +++ w/crates/metal2vulkan-runtime/src/command.rs
 @@ -294,6 +294,12 @@ pub(crate) struct Building {
@@ -391,7 +665,32 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..53aff5c3d9cfcd7fa81fdc801bfba57b
                  if let Some(held) = building.coherence() {
                      held.wrote(buffer.shared_range(held.atom));
                  }
-@@ -1485,6 +1539,68 @@ impl Building {
+@@ -1421,6 +1475,24 @@ impl Building {
+         Ok(marks.used(uses, segment, part))
+     }
+ 
++    /// Records full-image overwrites of linked heap textures whose command transitions their
++    /// entire image from `VK_IMAGE_LAYOUT_UNDEFINED` in place (see [`crate::alias::Marks::overwritten`]).
++    pub(crate) fn alias_overwrites(&mut self, places: &[&Arc<Placement>]) -> Result<(), Error> {
++        if places.is_empty() {
++            return Ok(());
++        }
++        if !self.last().signals.is_empty() {
++            self.split()?;
++        }
++        let segment = self.gpu.segments.len() - 1;
++        let part = self.gpu.segments[segment]
++            .aliased
++            .get_or_insert_with(Box::default);
++        let marks = self.marks.get_or_insert_with(Box::default);
++        marks.overwritten(places, part);
++        Ok(())
++    }
++
+     /// Whether a heap placement of the device has links (`crate::alias`): where none has, a
+     /// command's uses look at no placement.
+     pub(crate) fn aliased(&self) -> bool {
+@@ -1485,6 +1557,68 @@ impl Building {
          self.gpu.coherence.as_deref_mut()
      }
  
@@ -460,6 +759,17 @@ index 2264105428cc67bdf82334234e35f8d3346d1af3..53aff5c3d9cfcd7fa81fdc801bfba57b
      /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
      /// argument read.
      pub(crate) fn wrote(&mut self) {
+@@ -2221,6 +2355,10 @@ pub(crate) fn retire(
+     if let Some(held) = held {
+         if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
+             coherence.settle(core, coherence::Point::Retirement, &reach.written);
++            #[cfg(unix)]
++            if !reach.written_dma_bufs.is_empty() {
++                coherence.settle_dma_bufs(&reach.written_dma_bufs);
++            }
+             coherence.retired(reach);
+         }
+     }
 diff --git i/crates/metal2vulkan-runtime/src/device.rs w/crates/metal2vulkan-runtime/src/device.rs
 index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..05e46e87e3c18d26dea6770903eb85cb1ff3444b 100644
 --- i/crates/metal2vulkan-runtime/src/device.rs
@@ -948,7 +1258,7 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
 diff --git i/crates/metal2vulkan-runtime/src/floor.rs w/crates/metal2vulkan-runtime/src/floor.rs
-index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..d2e6d0ae3cbb1062d55ac97892c60e1ea7a261ff 100644
+index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..0bb4c89a720e15cdd380fbf104cab66d2327651b 100644
 --- i/crates/metal2vulkan-runtime/src/floor.rs
 +++ w/crates/metal2vulkan-runtime/src/floor.rs
 @@ -681,11 +681,9 @@ pub(crate) const REQUIRED: &[Feature] = &[
@@ -996,6 +1306,393 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..d2e6d0ae3cbb1062d55ac97892c60e1e
          .chain(QUAD_CONTROL)
          .chain(PIXEL_INTERLOCK)
      {
+@@ -1605,6 +1613,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+             *(feature.field)(&mut features) = vk::TRUE;
+         }
+     }
++    #[cfg(target_os = "android")]
++    let android_ahb = listed(ash::android::external_memory_android_hardware_buffer::NAME)
++        && listed(ash::ext::queue_family_foreign::NAME);
++    #[cfg(not(target_os = "android"))]
++    let android_ahb = false;
+     Ok(Capabilities {
+         float16: features.vulkan12.shader_float16 == vk::TRUE,
+         storage_read_without_format: features.core.shader_storage_image_read_without_format
+@@ -1638,6 +1651,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+                     .filter(|_| indirect_commands.is_some()),
+             )
+             .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
++            .chain(
++                [ash::android::external_memory_android_hardware_buffer::NAME]
++                    .iter()
++                    .filter(|_| android_ahb),
++            )
+             .copied()
+             .collect(),
+         queue_family,
+diff --git i/crates/metal2vulkan-runtime/src/import.rs w/crates/metal2vulkan-runtime/src/import.rs
+index 22b40f7b840bc0d728a43cc9c4816205fa395c6e..f9dac63176160096785d29da2c2cd4dc194f48d6 100644
+--- i/crates/metal2vulkan-runtime/src/import.rs
++++ w/crates/metal2vulkan-runtime/src/import.rs
+@@ -80,6 +80,10 @@ pub(crate) struct Imports {
+     /// the device's buffers import a dma-buf.
+     #[cfg(unix)]
+     pub(crate) dma_buf: Option<ash::khr::external_memory_fd::Device>,
++    /// `VK_ANDROID_external_memory_android_hardware_buffer`, where enabled and the device's
++    /// buffers import `AHardwareBuffer` (`FORMAT_BLOB`) without requiring a dedicated allocation.
++    #[cfg(target_os = "android")]
++    pub(crate) ahb: Option<ash::android::external_memory_android_hardware_buffer::Device>,
+     /// The import over several dma-bufs' sparse binding, where the device was made with it
+     /// ([`binds_dma_bufs`]) and its granule holds ([`Sparse::new`]).
+     #[cfg(unix)]
+@@ -178,6 +182,33 @@ impl Imports {
+             && enabled(ash::ext::external_memory_dma_buf::NAME)
+             && importable(ImportHandle::DmaBuf))
+         .then(|| ash::khr::external_memory_fd::Device::new(instance, device));
++        #[cfg(target_os = "android")]
++        let ahb = enabled(ash::android::external_memory_android_hardware_buffer::NAME)
++            .then(|| {
++                let info = vk::PhysicalDeviceExternalBufferInfo::default()
++                    .usage(floor::BUFFER_USAGE)
++                    .handle_type(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
++                let mut properties = vk::ExternalBufferProperties::default();
++                // SAFETY: the caller's.
++                unsafe {
++                    instance.get_physical_device_external_buffer_properties(
++                        physical,
++                        &info,
++                        &mut properties,
++                    )
++                };
++                let feats = properties
++                    .external_memory_properties
++                    .external_memory_features;
++                (feats.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
++                    && !feats.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY))
++                .then(|| {
++                    ash::android::external_memory_android_hardware_buffer::Device::new(
++                        instance, device,
++                    )
++                })
++            })
++            .flatten();
+         let coherent = (0u32..)
+             .zip(memory.memory_types_as_slice())
+             .filter(|(_, kind)| kind.property_flags.contains(COHERENT))
+@@ -188,6 +219,8 @@ impl Imports {
+             host,
+             #[cfg(unix)]
+             dma_buf,
++            #[cfg(target_os = "android")]
++            ahb,
+             #[cfg(unix)]
+             sparse: None,
+             coherent,
+@@ -521,6 +554,47 @@ pub(crate) fn dma_buf_type(
+     (taken != 0).then(|| taken.trailing_zeros()).ok_or(refused)
+ }
+ 
++/// The Android dma-buf / AHardwareBuffer memory type rule for devices whose Shared type is not
++/// host-coherent (`core.coherence.is_some()`): because Vulkan never calls `vkMapMemory` on an
++/// imported dma-buf (the host accesses its own mapping and cache coherence is maintained via
++/// `DMA_BUF_IOCTL_SYNC` on submission and settle), any type both offered by the handle query and
++/// listed by the buffer's requirements is valid. Prefers the standard coherent rule first, then
++/// the lead offered type if listed, then a device-local type in the lead type's heap, then the
++/// first mutually supported type.
++#[cfg(all(unix, any(target_os = "android", test)))]
++pub(crate) fn dma_buf_type_android(
++    handle: ImportHandle,
++    offered: u32,
++    listed: u32,
++    types: &DmaBufTypes,
++) -> Result<u32, Limit> {
++    if let Ok(index) = dma_buf_type(handle, true, offered, listed, types) {
++        return Ok(index);
++    }
++    let refused = Limit::ImportType {
++        handle,
++        offered,
++        listed,
++    };
++    let both = offered & listed;
++    if both == 0 {
++        return Err(refused);
++    }
++    let first = offered.trailing_zeros();
++    let Some(&heap) = types.heaps.get(first as usize) else {
++        return Err(refused);
++    };
++    let lead = 1u32 << first;
++    if both & lead != 0 {
++        return Ok(first);
++    }
++    let same_heap_dl = both & types.device_local & heap;
++    if same_heap_dl != 0 {
++        return Ok(same_heap_dl.trailing_zeros());
++    }
++    Ok(both.trailing_zeros())
++}
++
+ /// The host-memory rule: the first type the pointer's query `offered` that the buffer's
+ /// requirements `listed` and that is one of the `coherent` types.
+ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32> {
+@@ -602,6 +676,14 @@ impl Device {
+         let offered = properties.memory_type_bits;
+         let shared_coherent = core.coherence.is_none();
+         let listed = needs.memory_type_bits;
++        #[cfg(target_os = "android")]
++        let index = if shared_coherent {
++            dma_buf_type(handle, true, offered, listed, &core.imports.dma_buf_types)
++        } else {
++            dma_buf_type_android(handle, offered, listed, &core.imports.dma_buf_types)
++        }
++        .map_err(Error::Limit)?;
++        #[cfg(not(target_os = "android"))]
+         let index = dma_buf_type(
+             handle,
+             shared_coherent,
+@@ -611,6 +693,14 @@ impl Device {
+         )
+         .map_err(Error::Limit)?;
+         check_size(handle, len, &needs)?;
++        #[cfg(target_os = "android")]
++        let sync_fds = if shared_coherent {
++            Vec::new()
++        } else {
++            vec![Arc::new(fd.try_clone().map_err(Error::Fd)?)]
++        };
++        #[cfg(not(target_os = "android"))]
++        let sync_fds: Vec<Arc<OwnedFd>> = Vec::new();
+         let identity = identity(fd.as_raw_fd());
+         let raw = fd.into_raw_fd();
+         let mut import = vk::ImportMemoryFdInfoKHR::default()
+@@ -629,7 +719,7 @@ impl Device {
+             memory_type: index,
+         };
+         match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
+-            Ok(memory) => Ok((claim(core, memory, release), index)),
++            Ok(memory) => Ok((claim_with_sync(core, memory, release, sync_fds), index)),
+             Err(ImportFailed::Before(error)) => {
+                 // Nothing was imported, so the fd is still ours: closed, where it is still the
+                 // dma-buf.
+@@ -768,13 +858,21 @@ impl Device {
+                 needs.memory_type_bits & (1 << first)
+             });
+             let shared_coherent = core.coherence.is_none();
+-            match dma_buf_type(
++            #[cfg(target_os = "android")]
++            let chosen = if shared_coherent {
++                dma_buf_type(handle, true, offered, listed, &core.imports.dma_buf_types)
++            } else {
++                dma_buf_type_android(handle, offered, listed, &core.imports.dma_buf_types)
++            };
++            #[cfg(not(target_os = "android"))]
++            let chosen = dma_buf_type(
+                 handle,
+                 shared_coherent,
+                 offered,
+                 listed,
+                 &core.imports.dma_buf_types,
+-            ) {
++            );
++            match chosen {
+                 Ok(taken) => index = Some(taken),
+                 Err(refusal) => {
+                     destroy();
+@@ -806,8 +904,26 @@ impl Device {
+             }
+         };
+         let mut made = Vec::with_capacity(chunks.len());
++        #[cfg(target_os = "android")]
++        let mut sync_fds: Vec<Arc<OwnedFd>> = if core.coherence.is_some() {
++            Vec::with_capacity(chunks.len())
++        } else {
++            Vec::new()
++        };
++        #[cfg(not(target_os = "android"))]
++        let sync_fds: Vec<Arc<OwnedFd>> = Vec::new();
+         let mut rest = chunks.into_iter();
+         for (fd, chunk) in rest.by_ref() {
++            #[cfg(target_os = "android")]
++            if core.coherence.is_some() {
++                match fd.try_clone() {
++                    Ok(dup) => sync_fds.push(Arc::new(dup)),
++                    Err(error) => {
++                        undo(&made);
++                        return Err(Error::Fd(error));
++                    }
++                }
++            }
+             let identity = identity(fd.as_raw_fd());
+             let raw = fd.into_raw_fd();
+             let mut import = vk::ImportMemoryFdInfoKHR::default()
+@@ -866,6 +982,7 @@ impl Device {
+             bind,
+             space: needs.size,
+             numbers,
++            sync_fds,
+         };
+         let block = memory::sparse_block(core, parts, release);
+         let info = block.memory.info();
+@@ -986,6 +1103,80 @@ impl Device {
+         .map_err(ImportFailed::error)?;
+         Ok((claim(core, memory, release), index))
+     }
++
++    /// Imports an Android `AHardwareBuffer` (`AHARDWAREBUFFER_FORMAT_BLOB`) as a Shared block
++    /// backed by `VK_ANDROID_external_memory_android_hardware_buffer`.
++    ///
++    /// Per Vulkan spec (`VUID-VkMemoryAllocateInfo-allocationSize-02383`), the allocation uses
++    /// `props.allocation_size` reported by `vkGetAndroidHardwareBufferPropertiesANDROID`.
++    /// `vkAllocateMemory` acquires its own `AHardwareBuffer` reference and releases it on
++    /// `vkFreeMemory`, so the caller retains ownership of `buffer` until `release` runs.
++    ///
++    /// # Safety
++    ///
++    /// `buffer` is a valid non-null `AHardwareBuffer*` allocated with `FORMAT_BLOB` and GPU buffer
++    /// usage, and stays alive for at least the duration of this call.
++    #[cfg(target_os = "android")]
++    pub unsafe fn import_android_hardware_buffer(
++        &self,
++        buffer: *mut vk::AHardwareBuffer,
++        len: u64,
++        release: Option<Box<dyn FnOnce() + Send>>,
++    ) -> Result<(Block, u32), Error> {
++        let core = self.core();
++        let handle = ImportHandle::DmaBuf;
++        if core.closed() {
++            return Err(Error::Quiesced);
++        }
++        check_len(core, handle, len)?;
++        if buffer.is_null() {
++            return Err(Error::Limit(Limit::ImportAlignment {
++                handle,
++                len,
++                alignment: 1,
++            }));
++        }
++        let Some(ahb) = &core.imports.ahb else {
++            return Err(Error::Limit(Limit::NoImport { handle }));
++        };
++        let mut props = vk::AndroidHardwareBufferPropertiesANDROID::default();
++        // SAFETY: `ahb` is enabled and `buffer` is a valid AHardwareBuffer (caller's contract).
++        unsafe { ahb.get_android_hardware_buffer_properties(buffer, &mut props) }
++            .map_err(Error::vulkan("vkGetAndroidHardwareBufferPropertiesANDROID"))?;
++        let alloc_size = props.allocation_size;
++        if alloc_size < len {
++            return Err(Error::Limit(Limit::ImportAlignment {
++                handle,
++                len,
++                alignment: alloc_size.max(1),
++            }));
++        }
++        check_len(core, handle, alloc_size)?;
++        let ext_handle = vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID;
++        let needs = memory::import_requirements(core, alloc_size, ext_handle);
++        let index = dma_buf_type_android(
++            handle,
++            props.memory_type_bits,
++            needs.memory_type_bits,
++            &core.imports.dma_buf_types,
++        )
++        .map_err(Error::Limit)?;
++        check_size(handle, alloc_size, &needs)?;
++        let mut import = vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(buffer);
++        let mut flags =
++            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
++        let info = vk::MemoryAllocateInfo::default()
++            .allocation_size(alloc_size)
++            .memory_type_index(index)
++            .push_next(&mut import)
++            .push_next(&mut flags);
++        // SAFETY: valid AHB import using `props.allocation_size` and a mutually supported type.
++        let memory = unsafe {
++            memory::import(core, &info, ext_handle, None, Own::AndroidHardwareBuffer)
++        }
++        .map_err(ImportFailed::error)?;
++        Ok((claim(core, memory, release), index))
++    }
+ }
+ 
+ /// Makes a dma-buf surface's buffer ([`crate::Surface::buffer`]): one more import of the
+@@ -1095,6 +1286,19 @@ fn claim(core: &Arc<Core>, memory: memory::Memory, release: Option<Release>) ->
+     Block::claim(core, info, block)
+ }
+ 
++/// The consumer's handle of an imported dma-buf block with optional `DMA_BUF_IOCTL_SYNC` fds.
++#[cfg(unix)]
++fn claim_with_sync(
++    core: &Arc<Core>,
++    memory: memory::Memory,
++    release: Option<Release>,
++    sync_fds: Vec<Arc<std::os::fd::OwnedFd>>,
++) -> Block {
++    let info = memory.info();
++    let block = memory::Block::imported_with_sync(memory, Arc::clone(core), release, sync_fds);
++    Block::claim(core, info, block)
++}
++
+ /// The file `fd` names, by its device and inode; `None` where it names none.
+ #[cfg(unix)]
+ fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+@@ -1109,3 +1313,57 @@ fn identity(fd: std::os::fd::RawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+         _ => None,
+     }
+ }
++
++#[cfg(all(test, unix))]
++mod android_import_tests {
++    use super::*;
++
++    fn powervr_types() -> DmaBufTypes {
++        type F = vk::MemoryPropertyFlags;
++        // Exact 5 memory types reported by Pixel 11 Pro XL PowerVR CXTP-48-1536 MC1.
++        let types = [
++            vk::MemoryType {
++                property_flags: F::DEVICE_LOCAL,
++                heap_index: 1,
++            },
++            vk::MemoryType {
++                property_flags: F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_COHERENT,
++                heap_index: 1,
++            },
++            vk::MemoryType {
++                property_flags: F::DEVICE_LOCAL | F::HOST_VISIBLE | F::HOST_CACHED,
++                heap_index: 1,
++            },
++            vk::MemoryType {
++                property_flags: F::DEVICE_LOCAL | F::LAZILY_ALLOCATED,
++                heap_index: 1,
++            },
++            vk::MemoryType {
++                property_flags: F::DEVICE_LOCAL | F::PROTECTED,
++                heap_index: 0,
++            },
++        ];
++        DmaBufTypes::of(&types)
++    }
++
++    #[test]
++    fn android_dma_buf_rule_handles_non_coherent_powervr_types() {
++        let types = powervr_types();
++        let h = ImportHandle::DmaBuf;
++        // Prefers coherent type 1 when offered alongside device-local type 0 and cached type 2.
++        assert_eq!(dma_buf_type_android(h, 0b00111, 0b00111, &types), Ok(1));
++        // Falls back to non-coherent cached type 2 when only type 2 is offered (no coherent bit).
++        assert_eq!(dma_buf_type_android(h, 0b00100, 0b00111, &types), Ok(2));
++        // Falls back to device-local type 0 when only type 0 is offered (never vkMapMemory'd).
++        assert_eq!(dma_buf_type_android(h, 0b00001, 0b00111, &types), Ok(0));
++        // Refuses when offered and listed are disjoint.
++        assert_eq!(
++            dma_buf_type_android(h, 0b10000, 0b00111, &types),
++            Err(Limit::ImportType {
++                handle: h,
++                offered: 0b10000,
++                listed: 0b00111,
++            })
++        );
++    }
++}
 diff --git i/crates/metal2vulkan-runtime/src/kernel_map.rs w/crates/metal2vulkan-runtime/src/kernel_map.rs
 index 7a073d61c95272f6c3787bd44a44a9aa1e9be12c..37d6521e17063a9c0bc694834c8eabedd7c2c84d 100644
 --- i/crates/metal2vulkan-runtime/src/kernel_map.rs
@@ -1047,7 +1744,7 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod error;
  mod event;
 diff --git i/crates/metal2vulkan-runtime/src/memory.rs w/crates/metal2vulkan-runtime/src/memory.rs
-index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae05fa424e4 100644
+index 93bd4017b083579b50914f0f90b37627eb731303..39ea0bc471b6236735455dab049f72f43a48be85 100644
 --- i/crates/metal2vulkan-runtime/src/memory.rs
 +++ w/crates/metal2vulkan-runtime/src/memory.rs
 @@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1136,7 +1833,26 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      }
  
      /// The gauge of the bytes of the class's live allocations.
-@@ -561,10 +589,14 @@ pub(crate) struct Block {
+@@ -441,6 +469,9 @@ pub(crate) enum Own {
+     /// One dma-buf's import under such a buffer: memory and no buffer.
+     #[cfg(unix)]
+     Chunk,
++    /// An imported Android `AHardwareBuffer` (`FORMAT_BLOB`, `Device::import_android_hardware_buffer`).
++    #[cfg(target_os = "android")]
++    AndroidHardwareBuffer,
+ }
+ 
+ impl Memory {
+@@ -473,6 +504,8 @@ impl Memory {
+             Some(Own::Import { .. }) => true,
+             #[cfg(unix)]
+             Some(Own::Sparse { .. }) => true,
++            #[cfg(target_os = "android")]
++            Some(Own::AndroidHardwareBuffer) => true,
+             _ => false,
+         }
+     }
+@@ -561,14 +594,22 @@ pub(crate) struct Block {
      /// after this one, so the block-maker thread destroys the sparse buffer before it frees any
      /// of their memory, the last of them holding the release.
      _chunks: Vec<Block>,
@@ -1154,17 +1870,27 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      /// Of an exported surface's buffer in place ([`crate::Surface::buffer`]): the surface's
      /// memory, which its planes alias and which a part hands over whole
      /// (`crate::handed::Aliases`). `None` for every other block.
-@@ -576,6 +608,21 @@ impl Block {
+     pub(crate) aliases: Option<Arc<crate::handed::Aliases>>,
++    /// Duplicated dma-buf fds kept for `DMA_BUF_IOCTL_SYNC` cache coherence on non-coherent
++    /// Android devices; empty for pool blocks, coherent devices, and non-dma-buf imports.
++    #[cfg(unix)]
++    pub(crate) dma_buf_sync: Vec<Arc<std::os::fd::OwnedFd>>,
+ }
+ 
+ impl Block {
+@@ -576,22 +617,41 @@ impl Block {
          note(&core, &memory);
          Block {
              addressed: memory.exported().then(Arc::default),
 +            host_tracked: false,
-+            memory,
-+            core,
-+            release: Mutex::new(None),
-+            _under: None,
-+            _chunks: Vec::new(),
-+            aliases: None,
+             memory,
+             core,
+             release: Mutex::new(None),
+             _under: None,
+             _chunks: Vec::new(),
+             aliases: None,
++            #[cfg(unix)]
++            dma_buf_sync: Vec::new(),
 +        }
 +    }
 +
@@ -1173,10 +1899,15 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
 +        Block {
 +            addressed: Some(Arc::default()),
 +            host_tracked: true,
-             memory,
-             core,
-             release: Mutex::new(None),
-@@ -586,12 +633,12 @@ impl Block {
++            memory,
++            core,
++            release: Mutex::new(None),
++            _under: None,
++            _chunks: Vec::new(),
++            aliases: None,
++            #[cfg(unix)]
++            dma_buf_sync: Vec::new(),
+         }
      }
  
      /// A public call handed out a device address of the block's memory, where a shader may write
@@ -1192,23 +1923,55 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
              self.core.counters.count(Metric::ExportedBlocksAddressed);
          }
      }
-@@ -606,6 +653,7 @@ impl Block {
+@@ -606,10 +666,27 @@ impl Block {
              _under: None,
              _chunks: Vec::new(),
              addressed: None,
 +            host_tracked: false,
              aliases: None,
++            #[cfg(unix)]
++            dma_buf_sync: Vec::new(),
          }
      }
-@@ -620,6 +668,7 @@ impl Block {
+ 
++    /// An imported dma-buf block with duplicated sync fds for `DMA_BUF_IOCTL_SYNC` on non-coherent
++    /// Android devices.
++    #[cfg(unix)]
++    pub(crate) fn imported_with_sync(
++        memory: Memory,
++        core: Arc<Core>,
++        release: Option<Release>,
++        dma_buf_sync: Vec<Arc<std::os::fd::OwnedFd>>,
++    ) -> Block {
++        let mut block = Block::imported(memory, core, release);
++        block.dma_buf_sync = dma_buf_sync;
++        block
++    }
++
+     /// A surface's buffer on the allocation `under` holds ([`surface_view`]).
+     fn over(memory: Memory, core: Arc<Core>, under: Arc<Block>) -> Block {
+         note(&core, &memory);
+@@ -620,7 +697,10 @@ impl Block {
              _under: Some(under),
              _chunks: Vec::new(),
              addressed: None,
 +            host_tracked: false,
              aliases: None,
++            #[cfg(unix)]
++            dma_buf_sync: Vec::new(),
          }
      }
-@@ -690,8 +739,8 @@ struct Allocation {
+ }
+@@ -639,6 +719,8 @@ fn note(core: &Core, memory: &Memory) {
+         Some(Own::Sparse { .. }) => RangeKind::Sparse,
+         #[cfg(unix)]
+         Some(Own::Chunk) => return,
++        #[cfg(target_os = "android")]
++        Some(Own::AndroidHardwareBuffer) => RangeKind::Import,
+     };
+     (core.spans).made(memory.buffer, memory.address, memory.len, kind);
+ }
+@@ -690,8 +772,8 @@ struct Allocation {
      /// the class's free bytes, and the idle rule frees it next, so the next allocation tries
      /// device-local memory again.
      retiring: bool,
@@ -1219,7 +1982,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      /// ([`Gauges::shared_long_reused_bytes`](crate::Gauges::shared_long_reused_bytes)).
      reused: bool,
      /// Made by the block-maker thread while its class held no wholly free unit ([`run`]), and no
-@@ -701,11 +750,11 @@ struct Allocation {
+@@ -701,11 +783,11 @@ struct Allocation {
  }
  
  impl Allocation {
@@ -1235,7 +1998,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      }
  
      /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
-@@ -719,9 +768,9 @@ impl Allocation {
+@@ -719,9 +801,9 @@ impl Allocation {
  ///
  /// A take is the first free range of the class's allocations that fits it, in the order the
  /// allocations were made; a long allocation serves only takes of its own length. Where none fits,
@@ -1248,7 +2011,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
  /// ([`State::whole`]); a take never waits for it.
  ///
  /// The idle rule never frees the class's reserve, its last idle unit allocation in the order they
-@@ -1254,7 +1303,7 @@ impl Pool {
+@@ -1254,7 +1336,7 @@ impl Pool {
      /// Takes a block of `class` of at least `len` bytes for `core`: the first free range that
      /// fits, in the order the allocations were made, a long allocation only for a take of its own
      /// length; with no Vulkan call. Where none fits, a range of an allocation made here, of
@@ -1257,7 +2020,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      /// [`BlockMappings::map`] maps first, counted at `site`. A block's bytes are undefined.
      ///
      /// Err: [`Limit::BlockLen`] past the device's longest allocation or buffer;
-@@ -1315,8 +1364,8 @@ impl Pool {
+@@ -1315,8 +1397,8 @@ impl Pool {
      }
  
      /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
@@ -1268,7 +2031,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      fn own(
          &self,
          core: &Core,
-@@ -1327,7 +1376,8 @@ impl Pool {
+@@ -1327,7 +1409,8 @@ impl Pool {
          site: Site,
      ) -> Result<Memory, Error> {
          let started = crate::host_time();
@@ -1278,7 +2041,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
          let made = crate::host_time();
          allocation.made = (started, made.saturating_sub(started));
          let bytes = allocation.len;
-@@ -1656,15 +1706,15 @@ impl State {
+@@ -1656,15 +1739,15 @@ impl State {
          self.asked[internal.index()] || self.making == Some(internal)
      }
  
@@ -1298,7 +2061,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      fn whole(&self, class: MemoryClass) -> bool {
          (self.allocations[class.index()].iter())
              .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
-@@ -1709,12 +1759,13 @@ impl State {
+@@ -1709,12 +1792,13 @@ impl State {
  
      /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
      /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
@@ -1318,7 +2081,7 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
          let idle = (self.allocations[class.index()].iter())
              .filter(|allocation| allocation.live == 0 && !allocation.retiring);
-@@ -1821,7 +1872,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
+@@ -1821,7 +1905,7 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
  /// `None` where it was not made or not mapped.
  fn ahead(core: &Core, class: MemoryClass) -> Option<Allocation> {
      let started = crate::host_time();
@@ -1327,14 +2090,44 @@ index 93bd4017b083579b50914f0f90b37627eb731303..c8d56c9605f5674814225d77af63eae0
      allocation.made = (started, crate::host_time() - started);
      (core.counters).timed(Part::MakerMake, allocation.len, allocation.made.1, true);
      let (allocation, mapped) = core.pool.map_made(core, allocation, class, false);
-@@ -2612,6 +2663,7 @@ pub(crate) fn sparse_block(
+@@ -2443,6 +2527,11 @@ pub(crate) unsafe fn import(
+             core.counters.imported(len);
+             MemoryClass::Shared
+         }
++        #[cfg(target_os = "android")]
++        Own::AndroidHardwareBuffer => {
++            core.counters.imported(len);
++            MemoryClass::Shared
++        }
+         _ => {
+             core.counters.rise(Gauge::SurfaceBuffers);
+             #[cfg(unix)]
+@@ -2549,6 +2638,7 @@ pub(crate) struct SparseParts {
+     pub(crate) bind: u64,
+     pub(crate) space: u64,
+     pub(crate) numbers: (BlockId, AllocationId),
++    pub(crate) sync_fds: Vec<Arc<std::os::fd::OwnedFd>>,
+ }
+ 
+ /// The block of an import over several dma-bufs: Shared, as an import is, over the sparse buffer
+@@ -2569,6 +2659,7 @@ pub(crate) fn sparse_block(
+         bind,
+         space,
+         numbers: (id, allocation),
++        sync_fds,
+     } = parts;
+     let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+     // SAFETY: the buffer has device-address usage, and it is sparse
+@@ -2612,7 +2703,9 @@ pub(crate) fn sparse_block(
          _under: None,
          _chunks: chunks,
          addressed: None,
 +        host_tracked: false,
          aliases: None,
++        dma_buf_sync: sync_fds,
      }
  }
+ 
 diff --git i/crates/metal2vulkan-runtime/src/pipeline.rs w/crates/metal2vulkan-runtime/src/pipeline.rs
 index 501fde870372321329312c40629048a296b9b5f9..a8c37cfa10942c3eef682064ca4fc4cb62fbb49c 100644
 --- i/crates/metal2vulkan-runtime/src/pipeline.rs
@@ -1504,6 +2297,54 @@ index 501fde870372321329312c40629048a296b9b5f9..a8c37cfa10942c3eef682064ca4fc4cb
                  |compiled| match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
                      true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
                      false => Err(gap(KernelInputKind::ConstexprSampler)),
+diff --git i/crates/metal2vulkan-runtime/src/record.rs w/crates/metal2vulkan-runtime/src/record.rs
+index 7bb265bc5ead6dfa9485022f737d9b901112b654..b360ae663a68237026de2feb3cd1ef7722ede865 100644
+--- i/crates/metal2vulkan-runtime/src/record.rs
++++ w/crates/metal2vulkan-runtime/src/record.rs
+@@ -67,6 +67,11 @@ pub(crate) enum Reach {
+     Dispatches { indirect: bool },
+     /// Every later command, in this submission and every later one on the queue.
+     Commands,
++    /// Within a render pass interruption for an attachment feedback-loop read where no earlier
++    /// draw wrote general memory (`!self.wrote`): orders earlier colour/depth/stencil attachment
++    /// writes before subsequent fragment shader and attachment reads/writes without stalling
++    /// vertex/tiling (TA) or compute pipelines on TBDR GPUs.
++    AttachmentFeedback,
+     /// Every later command, and the host once it has waited for the work.
+     Host,
+ }
+@@ -76,6 +81,7 @@ impl Reach {
+     pub(crate) fn reaches_indirect(self) -> bool {
+         match self {
+             Reach::Dispatches { indirect } => indirect,
++            Reach::AttachmentFeedback => false,
+             Reach::Commands | Reach::Host => true,
+         }
+     }
+@@ -110,6 +116,23 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
+                 | vk::AccessFlags2::SHADER_WRITE
+                 | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+         ),
++        Reach::AttachmentFeedback => (
++            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
++            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
++            vk::PipelineStageFlags2::FRAGMENT_SHADER
++                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
++                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
++            vk::AccessFlags2::SHADER_READ
++                | vk::AccessFlags2::INPUT_ATTACHMENT_READ
++                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
++                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
++                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
++                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
++        ),
+         Reach::Commands => (
+             vk::PipelineStageFlags2::ALL_COMMANDS,
+             vk::AccessFlags2::MEMORY_WRITE,
 diff --git i/crates/metal2vulkan-runtime/src/render.rs w/crates/metal2vulkan-runtime/src/render.rs
 index 63b1cdd6a74d4c71449f439f00995abbffec951f..04ce1e04801801d829cae4cd9e79998121df39a9 100644
 --- i/crates/metal2vulkan-runtime/src/render.rs
@@ -1733,7 +2574,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..04ce1e04801801d829cae4cd9e799981
                  true => Ok(numbered.1.clone()),
                  false => Err(crate::pipeline::gap(
 diff --git i/crates/metal2vulkan-runtime/src/render_encoder.rs w/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9cce7aaf9 100644
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..14a5941efdaa58191b2746a03bc6ff55320a73df 100644
 --- i/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ w/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -116,7 +116,7 @@ use crate::fence::Fence;
@@ -1792,7 +2633,92 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
                  }
                  _ => None,
              };
-@@ -884,9 +893,9 @@ pub struct RenderCommandEncoder {
+@@ -496,6 +505,84 @@ fn shared_writes<'a>(
+     buffers.chain(textures)
+ }
+ 
++/// Rectangles rendered since the last attachment-read barrier, so consecutive `[[color(n)]]`
++/// feedback-loop draws whose scissor rects are disjoint do not end and restart rendering (avoiding
++/// PowerVR TBDR tile-SRAM flushes and `LOAD_OP_LOAD` reloads).
++#[derive(Default)]
++struct RenderedRects {
++    rects: Vec<[[u32; 2]; 2]>,
++    all: bool,
++}
++
++impl RenderedRects {
++    const MAX: usize = 16;
++
++    fn clear(&mut self) {
++        self.rects.clear();
++        self.all = false;
++    }
++
++    fn mark_all(&mut self) {
++        self.rects.clear();
++        self.all = true;
++    }
++
++    fn add(&mut self, rect: [[u32; 2]; 2]) {
++        if self.all || rect[0][0] >= rect[0][1] || rect[1][0] >= rect[1][1] {
++            return;
++        }
++        // Merge into an existing rect that already covers or overlaps this one.
++        for existing in &mut self.rects {
++            if existing[0][0] <= rect[0][0]
++                && existing[0][1] >= rect[0][1]
++                && existing[1][0] <= rect[1][0]
++                && existing[1][1] >= rect[1][1]
++            {
++                return;
++            }
++            if rect[0][0] <= existing[0][0]
++                && rect[0][1] >= existing[0][1]
++                && rect[1][0] <= existing[1][0]
++                && rect[1][1] >= existing[1][1]
++            {
++                *existing = rect;
++                return;
++            }
++        }
++        if self.rects.len() < Self::MAX {
++            self.rects.push(rect);
++            return;
++        }
++        let mut bounds = rect;
++        for &r in &self.rects {
++            bounds = [
++                [bounds[0][0].min(r[0][0]), bounds[0][1].max(r[0][1])],
++                [bounds[1][0].min(r[1][0]), bounds[1][1].max(r[1][1])],
++            ];
++        }
++        self.rects.clear();
++        self.rects.push(bounds);
++    }
++
++    /// Whether `rect` (expanded by 1 pixel on each edge to conservatively cover 2x2 fragment
++    /// helper quads) overlaps any region rendered since the last barrier.
++    fn overlaps(&self, rect: [[u32; 2]; 2]) -> bool {
++        if rect[0][0] >= rect[0][1] || rect[1][0] >= rect[1][1] {
++            return false;
++        }
++        if self.all {
++            return true;
++        }
++        let ex0 = rect[0][0].saturating_sub(1);
++        let ex1 = rect[0][1].saturating_add(1);
++        let ey0 = rect[1][0].saturating_sub(1);
++        let ey1 = rect[1][1].saturating_add(1);
++        self.rects
++            .iter()
++            .any(|r| r[0][0] < ex1 && ex0 < r[0][1] && r[1][0] < ey1 && ey0 < r[1][1])
++    }
++}
++
+ /// What a draw reads of its pass's attachments through textures
+ /// ([`RenderCommandEncoder::attachment_reads`]).
+ struct AttachmentReads {
+@@ -884,9 +971,9 @@ pub struct RenderCommandEncoder {
      /// The buffer slots `pipeline`'s content holds to 4, as
      /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
      words: u64,
@@ -1805,7 +2731,17 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
      /// The 4:2:2 textures `pipeline`'s content decodes, as [`RenderPipelineState::for_draws`]
      /// takes them; none where it is `base`.
      chroma: Chroma,
-@@ -1033,7 +1042,7 @@ impl CommandBuffer {
+@@ -962,6 +1049,9 @@ pub struct RenderCommandEncoder {
+     /// A memory barrier after draws that wrote no memory, which the next draw that reads an
+     /// attachment pays.
+     owed: bool,
++    /// Scissor/viewport regions rendered since the last attachment barrier, for eliding
++    /// feedback-loop interruptions between disjoint `[[color(n)]]` draws.
++    rendered_rects: RenderedRects,
+     /// The images the pass moved to the feedback layout.
+     moved: Vec<Moved>,
+     /// The images the pass's draws read through their shadows, without the feedback loop.
+@@ -1033,7 +1123,7 @@ impl CommandBuffer {
                      pipeline: None,
                      base: None,
                      words: 0,
@@ -1814,7 +2750,15 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
                      chroma: Chroma::default(),
                      folded: false,
                      factors: None,
-@@ -1097,6 +1106,97 @@ impl CommandBuffer {
+@@ -1073,6 +1163,7 @@ impl CommandBuffer {
+                     drew: false,
+                     pass_drew: false,
+                     owed: false,
++                    rendered_rects: RenderedRects::default(),
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
+                     shadow_slots: Vec::new(),
+@@ -1097,6 +1188,182 @@ impl CommandBuffer {
      }
  }
  
@@ -1909,10 +2853,95 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
 +    elidable
 +}
 +
++/// Linked heap-aliased attachment images in `pass` whose entire `VkImage` (every level, layer,
++/// aspect, and pixel) is unconditionally overwritten on load (`CLEAR` or `DONT_CARE`) with no
++/// stand-in, second plane, resolve aliasing, or duplicate attachment reference. Such attachments
++/// transition directly from `VK_IMAGE_LAYOUT_UNDEFINED` to their pass layout inside
++/// `PassStartBarriers`, avoiding a separate `alias::stage` lead command buffer, segment split,
++/// and intermediate `UNDEFINED -> SHADER_READ_ONLY_OPTIMAL` layout transition.
++///
++/// Walks `pass`'s fields directly so it does not bump `pass`'s test walk counters.
++fn direct_alias_overwrites(pass: &Pass) -> Vec<vk::Image> {
++    let overwrites = |load: vk::AttachmentLoadOp| {
++        matches!(
++            load,
++            vk::AttachmentLoadOp::CLEAR | vk::AttachmentLoadOp::DONT_CARE
++        )
++    };
++    let resolve_uses = |img: vk::Image| {
++        pass.colors
++            .iter()
++            .flatten()
++            .filter_map(|t| t.resolve.as_deref())
++            .chain(pass.depth.as_ref().and_then(|t| t.resolve.as_deref()))
++            .chain(pass.stencil.as_ref().and_then(|t| t.resolve.as_deref()))
++            .any(|r| r.attachment.image == img)
++    };
++    let color_plane_count = |img: vk::Image| {
++        pass.colors
++            .iter()
++            .flatten()
++            .chain(&pass.planes)
++            .filter(|t| t.attachment.image == img)
++            .count()
++    };
++    let ds_uses = |img: vk::Image| {
++        pass.depth
++            .iter()
++            .chain(&pass.stencil)
++            .any(|t| t.attachment.image == img)
++    };
++    let same_range = |a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange| {
++        a.aspect_mask == b.aspect_mask
++            && a.base_mip_level == b.base_mip_level
++            && a.level_count == b.level_count
++            && a.base_array_layer == b.base_array_layer
++            && a.layer_count == b.layer_count
++    };
++    let mut images = Vec::new();
++    let eligible = |t: &Target| -> bool {
++        t.stand_in.is_none()
++            && !t.texture.two_plane()
++            && !t.attachment.volume
++            && t.attachment.extent == pass.area
++            && same_range(t.texture.whole(), t.range())
++            && TextureObject::object(&t.texture)
++                .placement()
++                .is_some_and(|p| p.linked())
++            && !resolve_uses(t.attachment.image)
++    };
++    for t in pass.colors.iter().flatten() {
++        let img = t.attachment.image;
++        if overwrites(t.load)
++            && t.attachment.aspects == vk::ImageAspectFlags::COLOR
++            && eligible(t)
++            && color_plane_count(img) == 1
++            && !ds_uses(img)
++            && !images.contains(&img)
++        {
++            images.push(img);
++        }
++    }
++    if let Some(target) = pass.depth.as_ref().or(pass.stencil.as_ref()) {
++        let img = target.attachment.image;
++        let aspects = target.attachment.aspects;
++        let d_load = pass.depth.as_ref().map(|t| t.load);
++        let s_load = pass.stencil.as_ref().map(|t| t.load);
++        if depth_stencil_overwrites_all(aspects, d_load, s_load)
++            && eligible(target)
++            && color_plane_count(img) == 0
++            && !images.contains(&img)
++        {
++            images.push(img);
++        }
++    }
++    images
++}
++
  /// Checks `descriptor` and records its pass's first barrier, where it has one, and its
  /// `vkCmdBeginRendering`; the visibility result buffer borrowed.
  fn begin(
-@@ -1109,6 +1209,9 @@ fn begin(
+@@ -1109,6 +1376,9 @@ fn begin(
      if !core.feedback_loop {
          pass.objects = Some(crate::render_pass::begun(core, &pass)?);
      }
@@ -1922,7 +2951,76 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
      // The attachments, and where the pass resolves the resolve textures, which the pass writes:
      // a pass that resolves nothing walks no resolve.
      let resolves = || {
-@@ -1158,6 +1261,9 @@ fn begin(
+@@ -1148,16 +1418,73 @@ fn begin(
+         unsafe { building.lend_buffer(buffer) }
+     });
+     // Heap textures it renders into that an alias's write left stale move from undefined first
+-    // (`crate::alias`).
++    // (`crate::alias`). Full-image overwriting attachments transition directly from UNDEFINED to
++    // their attachment layout in PassStartBarriers; any other in-CB stale moves merge into
++    // PassStartBarriers when they do not collide with resolves or multi-target images.
++    let mut direct_alias_images: Vec<vk::Image> = Vec::new();
++    let mut alias_moves: Vec<vk::ImageMemoryBarrier2<'static>> = Vec::new();
+     if building.aliased() {
+-        let places = (pass.targets().map(|t| &t.texture))
+-            .chain(resolves().map(|r| &r.texture))
+-            .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
+-        building.places(places)?;
++        direct_alias_images = direct_alias_overwrites(&pass);
++        let mut overwritten_places = Vec::new();
++        let mut remaining_uses = Vec::new();
++        for t in pass.targets() {
++            if let Some(place) = TextureObject::object(&t.texture).placement() {
++                if place.linked() {
++                    if direct_alias_images.contains(&t.attachment.image) {
++                        overwritten_places.push(place);
++                    } else {
++                        remaining_uses.push((place, Access::Write));
++                    }
++                }
++            }
++        }
++        if pass.resolving {
++            for r in pass.resolves() {
++                if let Some(place) = TextureObject::object(&r.texture).placement() {
++                    if place.linked() {
++                        remaining_uses.push((place, Access::Write));
++                    }
++                }
++            }
++        }
++        if !remaining_uses.is_empty() {
++            alias_moves = building.aliases(&remaining_uses, false)?;
++        }
++        if !overwritten_places.is_empty() {
++            building.alias_overwrites(&overwritten_places)?;
++        }
++        let can_merge = !alias_moves.is_empty()
++            && alias_moves.iter().all(|m| {
++                let resolve_hit = pass
++                    .colors
++                    .iter()
++                    .flatten()
++                    .filter_map(|t| t.resolve.as_deref())
++                    .chain(pass.depth.as_ref().and_then(|t| t.resolve.as_deref()))
++                    .chain(pass.stencil.as_ref().and_then(|t| t.resolve.as_deref()))
++                    .any(|r| r.attachment.image == m.image);
++                let target_hits = pass
++                    .colors
++                    .iter()
++                    .flatten()
++                    .chain(&pass.planes)
++                    .chain(&pass.depth)
++                    .chain(&pass.stencil)
++                    .filter(|t| t.attachment.image == m.image)
++                    .count();
++                !resolve_hit && target_hits <= 1 && !direct_alias_images.contains(&m.image)
++            });
++        if !alias_moves.is_empty() && !can_merge {
++            building.record_moves(&alias_moves)?;
++            alias_moves.clear();
++        }
+     }
      building.overs_before(overs(), false)?;
      let opens = building.opens_command_buffer();
      let command = building.ordered_command()?;
@@ -1932,7 +3030,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
      // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
      // may have split the recording at a signal: the marks are the pass's own segment's
      // (`crate::over::ManagedOvers`).
-@@ -1172,6 +1278,9 @@ fn begin(
+@@ -1172,6 +1499,9 @@ fn begin(
          building.wrote_host();
      }
      // Every attachment over a Shared buffer is the pass's to write (`crate::coherence`).
@@ -1942,7 +3040,46 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
      if let Some(held) = building.coherence() {
          for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
              held.wrote(texture.shared_range(held.atom));
-@@ -1331,7 +1440,7 @@ impl RenderCommandEncoder {
+@@ -1180,10 +1510,34 @@ fn begin(
+     building.overs_after(overs(), false);
+     building.count(Metric::Passes);
+     let earlier = [memory_barrier(Reach::Commands)];
+-    let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+-        .filter(|t| t.moves())
+-        .map(|t| t.barrier(t.attachment.home, t.layout))
+-        .collect();
++    let mut away: Vec<vk::ImageMemoryBarrier2> = Vec::new();
++    let mut merged_alias_images: Vec<vk::Image> = Vec::new();
++    for t in pass.targets() {
++        let img = t.attachment.image;
++        if direct_alias_images.contains(&img) {
++            away.push(t.barrier(vk::ImageLayout::UNDEFINED, t.layout));
++        } else if let Some(m) = alias_moves.iter().find(|m| m.image == img) {
++            away.push(t.barrier(vk::ImageLayout::UNDEFINED, t.layout));
++            for range in around(t.texture.whole(), t.range()) {
++                away.push(layout_barrier(
++                    img,
++                    range,
++                    vk::ImageLayout::UNDEFINED,
++                    m.new_layout,
++                ));
++            }
++            merged_alias_images.push(img);
++            building.count(Metric::HeapMoves);
++        } else if t.moves() {
++            away.push(t.barrier(t.attachment.home, t.layout));
++        }
++    }
++    for m in alias_moves {
++        if !merged_alias_images.contains(&m.image) {
++            away.push(m);
++            building.count(Metric::HeapMoves);
++        }
++    }
+     if pass.resolving {
+         away.extend(
+             (pass.resolves())
+@@ -1331,7 +1685,7 @@ impl RenderCommandEncoder {
          self.pipeline = Some(state.clone());
          self.base = Some(state);
          self.words = 0;
@@ -1951,7 +3088,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
          self.chroma = Chroma::default();
          self.folded = false;
          self.route_draws();
-@@ -1447,14 +1556,31 @@ impl RenderCommandEncoder {
+@@ -1447,14 +1801,31 @@ impl RenderCommandEncoder {
          if chroma.plane_handles && !base.lowers_every_stage() {
              return Err(unplaned());
          }
@@ -1990,7 +3127,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
              }
          }
          let mut words = 0;
-@@ -1472,16 +1598,18 @@ impl RenderCommandEncoder {
+@@ -1472,16 +1843,18 @@ impl RenderCommandEncoder {
              }
          }
          let words = words & lowers;
@@ -2013,7 +3150,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
                  // SAFETY: the encoder holds the borrow, and it ends before its command buffer
                  // commits.
                  unsafe { self.building().lend_render_pipeline(&made) }
-@@ -1497,7 +1625,7 @@ impl RenderCommandEncoder {
+@@ -1497,7 +1870,7 @@ impl RenderCommandEncoder {
          };
          self.pipeline = Some(drawn);
          self.words = words;
@@ -2022,7 +3159,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
          self.chroma = chroma;
          self.folded = self.fold;
          self.push_filled = false;
-@@ -2357,6 +2485,7 @@ impl RenderCommandEncoder {
+@@ -2357,6 +2730,7 @@ impl RenderCommandEncoder {
          if buffer.is_shared() {
              building.wrote_host();
          }
@@ -2030,7 +3167,46 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
          if let Some(held) = building.coherence() {
              held.wrote(buffer.shared_range(held.atom));
          }
-@@ -2895,8 +3024,14 @@ impl RenderCommandEncoder {
+@@ -2491,6 +2865,7 @@ impl RenderCommandEncoder {
+                 shadowed.barrier();
+             }
+             self.in_place_owed = true;
++            self.rendered_rects.mark_all();
+         }
+         if self.wrote {
+             return self.ordered();
+@@ -2600,13 +2975,19 @@ impl RenderCommandEncoder {
+         }
+     }
+ 
+-    /// Ends the rendering, records one global memory barrier and begins the rendering again: the
+-    /// encoder's draws so far are ordered before its later ones.
++    /// Ends the rendering, records a barrier and begins the rendering again: the encoder's draws
++    /// so far are ordered before its later ones. Uses `Reach::AttachmentFeedback` when no draw
++    /// wrote general memory so TBDR vertex/tiling and compute pipelines are not stalled.
+     fn ordered(&mut self) -> Result<(), Error> {
++        let reach = match self.wrote {
++            true => Reach::Commands,
++            false => Reach::AttachmentFeedback,
++        };
+         (self.drew, self.owed, self.in_place_owed) = (false, false, false);
++        self.rendered_rects.clear();
+         self.interrupt(|building, _| {
+             let command = building.ordered_command()?;
+-            building.barrier(command, Reach::Commands, Metric::OtherBarriers);
++            building.barrier(command, reach, Metric::OtherBarriers);
+             Ok(())
+         })
+     }
+@@ -2637,6 +3018,7 @@ impl RenderCommandEncoder {
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+         (self.drew, self.owed) = (false, false);
++        self.rendered_rects.clear();
+         self.interrupt(|building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -2895,8 +3277,14 @@ impl RenderCommandEncoder {
          };
          // What it writes of Shared memory is settled before the host sees its progress, where
          // the Shared type is not host-coherent (`crate::coherence`).
@@ -2047,7 +3223,7 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
                  held.wrote(match resource {
                      Resource::Buffer(buffer) => buffer.shared_range(held.atom),
                      Resource::Texture(texture) => texture.shared_range(held.atom),
-@@ -3626,9 +3761,27 @@ impl RenderCommandEncoder {
+@@ -3626,9 +4014,27 @@ impl RenderCommandEncoder {
          let draws = &compiled.draws;
          if !self.facts.held {
              self.facts
@@ -2076,7 +3252,61 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
              if self.facts.host {
                  if let Some(held) = (self.building.as_mut()).and_then(Building::coherence) {
                      for range in shared_writes(draws, &self.tables, held.atom) {
-@@ -4922,12 +5075,15 @@ impl RenderCommandEncoder {
+@@ -3641,8 +4047,13 @@ impl RenderCommandEncoder {
+         // the pass, with no barrier from the program: after a draw of the pass, a draw that reads
+         // one pays the barrier a memory barrier owes, through the feedback loop, and without it
+         // copies again what it reads of what the earlier draws left out of date in the shadow.
++        // Skip the feedback-loop / in-place barrier when the draw's own-pixel rect is disjoint
++        // from all regions rendered since the last barrier (e.g. non-overlapping UI tiles).
+         if !draws.fetched.is_empty() && self.drew {
+-            (self.owed, self.in_place_owed) = (true, true);
++            let overlaps = executes || self.rendered_rects.overlaps(self.drawn(draws));
++            if overlaps {
++                (self.owed, self.in_place_owed) = (true, true);
++            }
+             let fetched: Vec<u32> = (draws.fetched.iter())
+                 .filter_map(|&color| self.pass.colors.get(color as usize)?.as_ref())
+                 .map(|target| target.texture.hazard_id())
+@@ -3732,6 +4143,7 @@ impl RenderCommandEncoder {
+         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
+         let discards = compiled.discards();
+         let writes_memory = draws.writes_memory;
++        let selects_viewport = draws.selects_viewport;
+         let planes = draws.planes;
+         let inputs = draws.inputs && own_inputs;
+         let building = (self.building.as_ref())
+@@ -3839,6 +4251,10 @@ impl RenderCommandEncoder {
+             && (commands
+                 || (self.pipeline.as_ref())
+                     .is_some_and(|state| state.inner.compiled.draws.reads_unbound));
++        let rendered_rect = (!writes_memory && !commands && !hidden).then(|| match selects_viewport {
++            true => self.drawn_over(self.viewport_count),
++            false => self.drawn_through(0),
++        });
+         let building = (self.building.as_mut())
+             .expect("an encoder holds its command buffer's recording until it ends");
+         if unslotted {
+@@ -3870,6 +4286,11 @@ impl RenderCommandEncoder {
+         }
+         self.wrote |= writes_memory;
+         (self.drew, self.pass_drew) = (true, true);
++        if writes_memory || commands {
++            self.rendered_rects.mark_all();
++        } else if let Some(drawn) = rendered_rect {
++            self.rendered_rects.add(drawn);
++        }
+         let (bind, first) = building.bind_graphics(pipeline);
+         // Set 2 before the first draw of the command buffer whose pipeline reads it.
+         if planes {
+@@ -4429,6 +4850,7 @@ impl RenderCommandEncoder {
+         block[at(ExecutionCounts::CAPACITY_AT)..][..4].copy_from_slice(&capacity.to_le_bytes());
+         block[at(ExecutionCounts::PART_AT)..][..4].copy_from_slice(&part.to_le_bytes());
+         (self.drew, self.owed) = (false, false);
++        self.rendered_rects.clear();
+         let mut counts = 0;
+         self.interrupt(|building, core| {
+             let placed = building.write_ring_placed(&block)?;
+@@ -4922,12 +5344,15 @@ impl RenderCommandEncoder {
              return;
          };
          let draws = &state.inner.compiled.draws;
@@ -2098,8 +3328,50 @@ index 61b0456130da71e8dff08825e847f6be9ac3fb5e..f12b706758dec500c924b661157970d9
      }
  
      /// Records the dynamic state that changed since the last draw, and the draw's topology and
+@@ -5750,3 +6175,41 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
+         axis(v.origin_y, v.height, extent[1]),
+     ]
+ }
++
++#[cfg(test)]
++mod rendered_rect_tests {
++    use super::RenderedRects;
++
++    #[test]
++    fn disjoint_rects_do_not_overlap_beyond_quad_guard_band() {
++        let mut rects = RenderedRects::default();
++        rects.add([[0, 100], [0, 100]]);
++        // Far away: disjoint.
++        assert!(!rects.overlaps([[200, 300], [0, 100]]));
++        // 1px apart: disjoint even after 1px quad guard band (ex0=101, r[0][1]=100 -> 101 < 100 false).
++        assert!(!rects.overlaps([[102, 200], [0, 100]]));
++        // Directly adjacent (touching edge): conservatively overlaps for 2x2 helper quads.
++        assert!(rects.overlaps([[100, 200], [0, 100]]));
++        // Overlapping: overlaps.
++        assert!(rects.overlaps([[50, 150], [50, 150]]));
++        // Empty rect: never overlaps.
++        assert!(!rects.overlaps([[50, 50], [0, 100]]));
++        // After clear: nothing overlaps.
++        rects.clear();
++        assert!(!rects.overlaps([[0, 100], [0, 100]]));
++    }
++
++    #[test]
++    fn mark_all_and_cap_collapse_conservatively() {
++        let mut rects = RenderedRects::default();
++        for i in 0..20u32 {
++            let x = i * 20;
++            rects.add([[x, x + 10], [0, 10]]);
++        }
++        // Past MAX (16), rects collapsed to bounding box [0, 390] x [0, 10].
++        assert!(rects.overlaps([[15, 16], [0, 10]]));
++        assert!(!rects.overlaps([[0, 10], [50, 60]]));
++        rects.mark_all();
++        assert!(rects.overlaps([[500, 600], [500, 600]]));
++    }
++}
 diff --git i/crates/metal2vulkan-runtime/src/submit.rs w/crates/metal2vulkan-runtime/src/submit.rs
-index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41cf9909ab 100644
+index 66108619bb8535f99482214ce4087aab59bd03ca..5adc7889a75fc46bb15c1669a917d57fc1204ea3 100644
 --- i/crates/metal2vulkan-runtime/src/submit.rs
 +++ w/crates/metal2vulkan-runtime/src/submit.rs
 @@ -738,6 +738,13 @@ struct Batch {
@@ -2116,7 +3388,16 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
  }
  
  /// What a batch flushes before it is submitted, where the Shared type is not host-coherent
-@@ -1212,7 +1219,7 @@ impl Work {
+@@ -748,6 +755,8 @@ struct Batch {
+ struct Flushes {
+     reached: Vec<Arc<Ranges>>,
+     copied: Vec<Range>,
++    #[cfg(unix)]
++    copied_dma_bufs: Vec<Arc<std::os::fd::OwnedFd>>,
+ }
+ 
+ /// One part of a submit info: a segment's or an upload's commands and its signals, and for a
+@@ -1212,7 +1221,7 @@ impl Work {
          let upload = state.current(core)?;
          let homes: Vec<Homing> = (held.iter())
              .filter_map(|item| match item {
@@ -2125,7 +3406,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
                  _ => None,
              })
              .collect();
-@@ -1570,7 +1577,8 @@ impl Work {
+@@ -1570,7 +1579,8 @@ impl Work {
              // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
              // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
              // `zeros_for` answered for it.
@@ -2135,7 +3416,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
          })
      }
  
-@@ -1872,6 +1880,7 @@ impl WorkState {
+@@ -1872,6 +1882,7 @@ impl WorkState {
          released: &AtomicU64,
          value: u64,
          through: u64,
@@ -2143,7 +3424,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
      ) -> Vec<Upload> {
          let within = (self.sealed.iter())
              .take_while(|upload| upload.number <= through)
-@@ -1903,7 +1912,8 @@ impl WorkState {
+@@ -1903,7 +1914,8 @@ impl WorkState {
              }
              for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
                  // One an upload copied to or from was moved before its copy, and is held.
@@ -2153,7 +3434,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
                      homes.push(homing);
                      held.push(Held::Texture(image));
                  }
-@@ -2281,7 +2291,29 @@ impl WorkState {
+@@ -2281,7 +2293,29 @@ impl WorkState {
              handed: Vec::new(),
              flushes: None,
              lost: None,
@@ -2183,7 +3464,18 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
          if leads {
              group.run = group.run.saturating_add(run.unwrap_or(u64::MAX));
              group.starts.push(group.segments.len());
-@@ -2509,7 +2541,8 @@ impl WorkState {
+@@ -2450,6 +2484,10 @@ impl WorkState {
+             if let Some(coherence) = &core.coherence {
+                 let flushes = batch.flushes.get_or_insert_with(Box::default);
+                 flushes.copied.extend(copy_in.shared_ranges(coherence.atom));
++                #[cfg(unix)]
++                flushes
++                    .copied_dma_bufs
++                    .extend(copy_in.dma_buf_sync_fds().cloned());
+             }
+             // A taker with nothing for the GPU has the copy-in as its submission
+             // (`Gpu::copy_in_only`). It has one segment, so its group finished it.
+@@ -2509,7 +2547,8 @@ impl WorkState {
              .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
          (self.carried)
              .extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, pending.value)));
@@ -2193,7 +3485,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
          Some((value, alone.then_some(uploaded), uploads, batch))
      }
  
-@@ -2847,7 +2880,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
+@@ -2847,7 +2886,7 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
      }
      if state.flush > 0 && !sent {
          let value = state.progress + 1;
@@ -2202,7 +3494,7 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
          if !uploads.is_empty() {
              state.progress = value;
              drop(state);
-@@ -2918,6 +2951,8 @@ impl Batch {
+@@ -2918,6 +2957,8 @@ impl Batch {
              handed: Vec::new(),
              flushes: None,
              lost: None,
@@ -2211,6 +3503,45 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..acb1f858f2823c3496c3c6a36fff1c41
          }
      }
  }
+@@ -3373,6 +3414,13 @@ fn submit(core: &Core, value: u64, alone: Option<u64>, mut uploads: Vec<Upload>,
+         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
+         // One command buffer and no copy-in flushes its own ranges, merged at its commit.
+         if let Some(flushes) = flushes {
++            #[cfg(unix)]
++            let Flushes {
++                reached,
++                copied,
++                copied_dma_bufs,
++            } = *flushes;
++            #[cfg(not(unix))]
+             let Flushes { reached, copied } = *flushes;
+             if let Some(coherence) = &core.coherence {
+                 match (copied.is_empty(), &reached[..]) {
+@@ -3386,6 +3434,24 @@ fn submit(core: &Core, value: u64, alone: Option<u64>, mut uploads: Vec<Upload>,
+                         coherence.flush(core, Point::Reach, &flushed);
+                     }
+                 }
++                #[cfg(unix)]
++                match (copied_dma_bufs.is_empty(), &reached[..]) {
++                    (true, [one]) => {
++                        if !one.reached_dma_bufs.is_empty() {
++                            coherence.flush_dma_bufs(&one.reached_dma_bufs);
++                        }
++                    }
++                    _ => {
++                        let mut dma_bufs = copied_dma_bufs;
++                        dma_bufs.extend(
++                            (reached.iter()).flat_map(|ranges| ranges.reached_dma_bufs.iter().cloned()),
++                        );
++                        if !dma_bufs.is_empty() {
++                            coherence::dedup_dma_bufs(&mut dma_bufs);
++                            coherence.flush_dma_bufs(&dma_bufs);
++                        }
++                    }
++                }
+             }
+         }
+         let asked = times::host_time();
 diff --git i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs w/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
 index 4c5a08d55aa29283e0aa51aa41dd8d04a943d919..0f14445b8cd07e38a1a1269feee182701c50aa67 100644
 --- i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
@@ -3026,7 +4357,7 @@ index 7bc7589702faa53de50de531dfed26bad1ab8bd3..dee0f1456df705ce17f358f083f29bf8
 +    assert_eq!(union_span(16384..18432, 4096..8192), 4096..18432);
 +}
 diff --git i/crates/metal2vulkan-runtime/src/texture.rs w/crates/metal2vulkan-runtime/src/texture.rs
-index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca45553100e8deca 100644
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..5f5badf9def31f5512c3e6c11f079c2c676aa76c 100644
 --- i/crates/metal2vulkan-runtime/src/texture.rs
 +++ w/crates/metal2vulkan-runtime/src/texture.rs
 @@ -240,10 +240,10 @@ pub(crate) struct TextureInner {
@@ -3211,7 +4542,16 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// Whether a storage view of the plan's format reads without a format: the format's
      /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, the format query a translator's
      /// storage read by the formats' own bits takes, which a device without
-@@ -3717,7 +3765,20 @@ fn planned(
+@@ -3284,6 +3332,8 @@ fn memory_cause(own: Own) -> OverCause {
+         Own::Sparse { .. } | Own::Chunk => OverCause::DmaBufs,
+         Own::Export { .. } => OverCause::Dedicated,
+         Own::Surface { .. } => OverCause::Surface,
++        #[cfg(target_os = "android")]
++        Own::AndroidHardwareBuffer => OverCause::Dedicated,
+     }
+ }
+ 
+@@ -3717,7 +3767,20 @@ fn planned(
          return Err(gap(TextureFormatCause::SecondPlane));
      }
      let profile = core.translator.profile();
@@ -3233,7 +4573,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      // A texture that renders through its word is an image of the word's format that lists its
      // own (`Plan::attachment_word`).
      if let Some(word) = plan.attachment_word {
-@@ -3730,14 +3791,13 @@ fn planned(
+@@ -3730,14 +3793,13 @@ fn planned(
          }
      }
      plan.view_formats = view_formats;
@@ -3253,7 +4593,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      }
      // A square 2D array of six slices or more is made cube-compatible where the device's image
      // format query takes the flag (`Plan::cube`).
-@@ -3960,18 +4020,55 @@ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::Form
+@@ -3960,18 +4022,55 @@ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::Form
          && profile.supports_format(mapping.format, FormatUsage::StorageImageWriteWithoutFormat)
  }
  
@@ -3318,7 +4658,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
  }
  
  /// Whether textures of `texture_type` are multisampled, which Metal's shaders only read (the
-@@ -4443,6 +4540,7 @@ fn second_plane(
+@@ -4443,6 +4542,7 @@ fn second_plane(
          homed: AtomicBool::new(false),
          released: Mutex::new(None),
          zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
@@ -3326,7 +4666,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
          imported: None,
          drawable: None,
          plane: None,
-@@ -4998,8 +5096,8 @@ impl Made {
+@@ -4998,8 +5098,8 @@ impl Made {
              ),
              _ => None,
          };
@@ -3337,7 +4677,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
          let storage = match plan.storage.then_some((plan.format, own)).or(twin) {
              Some(format) => Some(view(
                  storage_view_type(shape.view_type),
-@@ -5592,6 +5690,46 @@ impl TextureInner {
+@@ -5592,6 +5692,46 @@ impl TextureInner {
      }
  }
  
@@ -3384,7 +4724,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
  impl TextureInner {
      /// The block of the heap its image lies in, where it is a heap's texture: the block a
      /// `use_heap` declaration names.
-@@ -5602,6 +5740,80 @@ impl TextureInner {
+@@ -5602,6 +5742,80 @@ impl TextureInner {
          }
      }
  
@@ -3465,7 +4805,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// Its image's placement in its heap, where it was placed in one (`crate::alias`).
      pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
          self.place.as_ref()
-@@ -5615,6 +5827,12 @@ impl TextureInner {
+@@ -5615,6 +5829,12 @@ impl TextureInner {
          }
      }
  
@@ -3478,7 +4818,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// Its image, on a path a texture buffer never reaches: each call that would take one there
      /// refuses it first (copies and blits, render pass attachments, views, drawables and the
      /// copies over buffers, whose texture is never one), and a texture buffer takes no upload.
-@@ -5634,9 +5852,9 @@ impl TextureInner {
+@@ -5634,9 +5854,9 @@ impl TextureInner {
          let [level, layer] = self.base();
          let image = self.imaged().image;
          let storage = vk::ImageUsageFlags::STORAGE;
@@ -3490,7 +4830,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
              None => (self.format, (self.views_usage).map(|usage| usage & storage)),
          };
          let mut views = Vec::with_capacity(levels as usize);
-@@ -5746,6 +5964,15 @@ impl TextureInner {
+@@ -5746,6 +5966,15 @@ impl TextureInner {
  }
  
  impl Texture {
@@ -3506,7 +4846,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// A Managed texture's named bytes ([`Device::new_managed_texture`]), as a handle of the
      /// buffer, and their places, one for each level and, within it, each slice. `None` for any
      /// other texture.
-@@ -6066,15 +6293,18 @@ impl Texture {
+@@ -6066,15 +6295,18 @@ impl Texture {
          // An 8-bit sRGB texture's storage view is its UNORM twin's, not of its own format.
          let root = (inner.view.as_ref()).map_or(inner, |view| &view.parent);
          let extended = plan.storage && (image.storage.is_none() || root.twin.is_some());
@@ -3530,7 +4870,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
          if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
              plan.sampled = None;
          }
-@@ -6099,7 +6329,7 @@ impl Texture {
+@@ -6099,7 +6331,7 @@ impl Texture {
                  false => shape.view_type,
              };
              let (format, usage) = match twin.filter(|_| stored) {
@@ -3539,7 +4879,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
                  None => (plan.format, views_usage.map(|usage| usage & role)),
              };
              // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
-@@ -6780,6 +7010,11 @@ pub(crate) trait TextureObject {
+@@ -6780,6 +7012,11 @@ pub(crate) trait TextureObject {
          self.object().imaged().image
      }
  
@@ -3551,7 +4891,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// Whether it is a texture buffer, whose texels are its buffer's bytes, read through a buffer
      /// view: no copy, blit, pass or view of an image reaches it.
      fn texels(&self) -> bool {
-@@ -7625,13 +7860,26 @@ pub(crate) trait TextureObject {
+@@ -7625,13 +7862,26 @@ pub(crate) trait TextureObject {
          (written && !stored).then_some(d.pixel_format)
      }
  
@@ -3581,7 +4921,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// Whether it is a view with a storage element through the storage usage its image took for
      /// the view's format alone (`View`'s `extended`), which
      /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
-@@ -7859,25 +8107,73 @@ pub(crate) trait TextureObject {
+@@ -7859,25 +8109,93 @@ pub(crate) trait TextureObject {
      /// texture, a texture buffer among them.
      fn bound(&self) -> Option<crate::blit::Span> {
          let image = self.object().image_of()?;
@@ -3666,10 +5006,30 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
 +            }
 +        }
 +        None
++    }
++
++    /// Duplicated dma-buf fds of the texture's backing block for `DMA_BUF_IOCTL_SYNC` on
++    /// non-coherent Android devices; empty for all other textures.
++    #[cfg(unix)]
++    fn dma_buf_sync(&self) -> &[Arc<std::os::fd::OwnedFd>] {
++        let inner = self.object();
++        if let Some(named) = &inner.named {
++            let (block, copy) = named.buffer.held();
++            if copy.is_none() {
++                return &block.dma_buf_sync;
++            }
++            return &[];
++        }
++        if let Some(image) = inner.image_of() {
++            if let Some(Under::Heap { block, .. }) = &image._under {
++                return &block.dma_buf_sync;
++            }
++        }
++        &[]
      }
  
      /// Whether the host reads the GPU's writes to it with no copy: a texture in place over a
-@@ -7898,6 +8194,39 @@ pub(crate) trait TextureObject {
+@@ -7898,6 +8216,39 @@ pub(crate) trait TextureObject {
          })
      }
  
@@ -3709,7 +5069,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
      /// The buffer it lies over, in any form: a texture made over a buffer, a view of one, a
      /// texture buffer. An encoder that names it names that buffer (`crate::capture::Names`).
      fn over_buffer(&self) -> Option<&Arc<BufferInner>> {
-@@ -7947,7 +8276,7 @@ pub(crate) trait TextureObject {
+@@ -7947,7 +8298,7 @@ pub(crate) trait TextureObject {
              shared: named.buffer.is_shared(),
              class: device_copy.is_none().then_some(block.memory.class),
              imported: device_copy.is_none() && block.memory.imported(),
@@ -3718,7 +5078,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
              kind: OverCopyKind {
                  cause,
                  pixel_format: d.pixel_format,
-@@ -9004,6 +9333,7 @@ impl Device {
+@@ -9004,6 +9355,7 @@ impl Device {
                  elements,
                  writes: form.writes,
                  words: form.words.is_some(),
@@ -3726,7 +5086,7 @@ index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..49a82ca1fcf8a142c72b3191ca455531
              }),
              format: form.format,
              storage_reads: form.reads,
-@@ -9279,6 +9609,7 @@ impl Device {
+@@ -9279,6 +9631,7 @@ impl Device {
              released: Mutex::new(None),
              imported: None,
              zero: None,

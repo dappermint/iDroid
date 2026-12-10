@@ -1913,9 +1913,18 @@ index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb47
                  self.kept.takes().take(&self.device);
                  // Not complete until its first completed handler runs, which a refusal never runs.
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc02bb5e6f9 100644
+index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445614db761 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -159,7 +159,7 @@
+ use std::collections::BTreeMap;
+ use std::ops::Range;
+ use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Weak};
+ 
+ use metal2vulkan_runtime as rt;
 @@ -476,7 +476,7 @@ pub(super) unsafe fn import(
      kind: Kind,
      release: NoCopyDeallocator,
@@ -2044,7 +2053,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
  /// Whether the completion of the command buffer that uses `copies` has one to sync
  /// ([`merging`]): a use that can write a copy whose GPU writes reach its pages, which it merges
  /// back, or one of unchanging pages, which it writes again. A copy of other read-only pages is
-@@ -1130,29 +1172,43 @@ impl Copied {
+@@ -1130,29 +1172,83 @@ impl Copied {
              Kind::Unchanging { .. } => return (0, 0),
          }
          let mut base = self.base.lock();
@@ -2052,6 +2061,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
          let mut written = 0;
          let mut scanned = 0;
 +        let mut dirty_run: Option<(u64, u64)> = None;
++        let aligned = (self.home.as_ptr() as usize).is_multiple_of(8);
          let base = base.as_chunks_mut::<WORDS>().0;
          for chunk in chunks.flatten() {
              scanned += CHUNK.to_u64();
@@ -2059,23 +2069,70 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
              let at = chunk * CHUNK;
 -            // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
 -            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
-+            // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
-+            let now = unsafe { read_chunk(self.home, at) };
-             if now == *was {
-                 continue;
-             }
-             for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
-                 if now != was {
+-            if now == *was {
+-                continue;
+-            }
+-            for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+-                if now != was {
 -                    // SAFETY: the word lies in the copy's first bytes, the length of the pages,
 -                    // 8-aligned as the copy is.
 -                    let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
-+                    // SAFETY: the word lies in the copy's first bytes, 8-aligned.
-+                    let to = unsafe { self.copy.as_ptr().add(at + i * 8) };
-                     // SAFETY: as above.
-                     written += unsafe { store(to, *now, *was, None) };
-                     *was = *now;
+-                    // SAFETY: as above.
+-                    written += unsafe { store(to, *now, *was, None) };
+-                    *was = *now;
++            let mut chunk_dirty = false;
++            if aligned {
++                const { assert!(WORDS.is_multiple_of(4)) };
++                // SAFETY: `self.home` is 8-aligned, `at` is a multiple of `CHUNK` (4096), and the
++                // chunk lies in the mapped pages (`new`'s contract). Using `AtomicU64::load(Relaxed)`
++                // avoids creating a non-atomic reference to guest-writable memory and eliminates
++                // the 4 KiB stack zero+copy on unchanged chunks.
++                let src = unsafe { &*self.home.as_ptr().add(at).cast::<[AtomicU64; WORDS]>() };
++                let mut i = 0;
++                while i < WORDS {
++                    let s0 = src[i].load(Ordering::Relaxed);
++                    let s1 = src[i + 1].load(Ordering::Relaxed);
++                    let s2 = src[i + 2].load(Ordering::Relaxed);
++                    let s3 = src[i + 3].load(Ordering::Relaxed);
++                    let diff = (s0 ^ was[i])
++                        | (s1 ^ was[i + 1])
++                        | (s2 ^ was[i + 2])
++                        | (s3 ^ was[i + 3]);
++                    if diff != 0 {
++                        for (k, now) in [s0, s1, s2, s3].into_iter().enumerate() {
++                            let idx = i + k;
++                            let w = &mut was[idx];
++                            if now != *w {
++                                // SAFETY: the word lies in the copy's first bytes, 8-aligned.
++                                let to = unsafe { self.copy.as_ptr().add(at + idx * 8) };
++                                // SAFETY: as above.
++                                written += unsafe { store(to, now, *w, None) };
++                                *w = now;
++                                chunk_dirty = true;
++                            }
++                        }
++                    }
++                    i += 4;
++                }
++            } else {
++                // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
++                let now = unsafe { read_chunk(self.home, at) };
++                if now != *was {
++                    for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
++                        if now != was {
++                            // SAFETY: the word lies in the copy's first bytes, 8-aligned.
++                            let to = unsafe { self.copy.as_ptr().add(at + i * 8) };
++                            // SAFETY: as above.
++                            written += unsafe { store(to, *now, *was, None) };
++                            *was = *now;
++                            chunk_dirty = true;
++                        }
++                    }
                  }
              }
++            if !chunk_dirty {
++                continue;
++            }
 +            let start = at.to_u64();
 +            let end = (at + CHUNK).to_u64();
 +            match dirty_run {
@@ -2094,7 +2151,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
          }
          (written, scanned)
      }
-@@ -1199,6 +1255,9 @@ impl Copied {
+@@ -1199,6 +1295,9 @@ impl Copied {
                      past - at,
                  );
              }
@@ -2104,39 +2161,88 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
              written += (past - at).to_u64();
          }
          (written, written)
-@@ -1208,7 +1267,6 @@ impl Copied {
+@@ -1208,29 +1307,64 @@ impl Copied {
      /// still are the base's, and the base takes the copy's: the bytes written.
      fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
          let mut base = self.base.lock();
 -        let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
          let mut written = 0;
          let mut scanned = 0;
++        let aligned = (self.home.as_ptr() as usize).is_multiple_of(8)
++            && (self.copy.as_ptr() as usize).is_multiple_of(8);
          let base = base.as_chunks_mut::<WORDS>().0;
-@@ -1216,18 +1274,18 @@ impl Copied {
+         for chunk in chunks.flatten() {
              scanned += CHUNK.to_u64();
              let was = &mut base[chunk];
              let at = chunk * CHUNK;
 -            // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
 -            unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
-+            // SAFETY: the chunk lies in the copy's first bytes (`new`'s contract).
-+            let gpu = unsafe { read_chunk(self.copy, at) };
-             if gpu == *was {
-                 continue;
-             }
+-            if gpu == *was {
+-                continue;
+-            }
 -            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
 -            unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
-+            // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
-+            let cpu = unsafe { read_chunk(self.home, at) };
-             let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
-             for (i, ((gpu, cpu), was)) in words.enumerate() {
-                 if gpu != was {
-                     // SAFETY: the word lies in the pages, 8-aligned as they are.
+-            let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
+-            for (i, ((gpu, cpu), was)) in words.enumerate() {
+-                if gpu != was {
+-                    // SAFETY: the word lies in the pages, 8-aligned as they are.
 -                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
-+                    let to = unsafe { self.home.as_ptr().add(at + i * 8) };
-                     // SAFETY: as above.
-                     written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
-                     *was = *gpu;
-@@ -1250,19 +1308,26 @@ impl Copied {
+-                    // SAFETY: as above.
+-                    written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+-                    *was = *gpu;
++            if aligned {
++                const { assert!(WORDS.is_multiple_of(4)) };
++                // SAFETY: both `self.copy` and `self.home` are 8-aligned, `at` is a multiple of
++                // `CHUNK`, and the chunk lies within both mappings (`new`'s contract).
++                let gpu = unsafe { &*self.copy.as_ptr().add(at).cast::<[AtomicU64; WORDS]>() };
++                let home = unsafe { &*self.home.as_ptr().add(at).cast::<[AtomicU64; WORDS]>() };
++                let mut i = 0;
++                while i < WORDS {
++                    let g0 = gpu[i].load(Ordering::Relaxed);
++                    let g1 = gpu[i + 1].load(Ordering::Relaxed);
++                    let g2 = gpu[i + 2].load(Ordering::Relaxed);
++                    let g3 = gpu[i + 3].load(Ordering::Relaxed);
++                    let diff = (g0 ^ was[i])
++                        | (g1 ^ was[i + 1])
++                        | (g2 ^ was[i + 2])
++                        | (g3 ^ was[i + 3]);
++                    if diff != 0 {
++                        for (k, g) in [g0, g1, g2, g3].into_iter().enumerate() {
++                            let idx = i + k;
++                            let w = &mut was[idx];
++                            if g != *w {
++                                let cpu = home[idx].load(Ordering::Relaxed);
++                                // SAFETY: the word lies in the pages, 8-aligned as they are.
++                                let to = unsafe { self.home.as_ptr().add(at + idx * 8) };
++                                // SAFETY: as above.
++                                written += unsafe { store(to, g, *w, Some(cpu)) };
++                                *w = g;
++                            }
++                        }
++                    }
++                    i += 4;
++                }
++            } else {
++                // SAFETY: the chunk lies in the copy's first bytes (`new`'s contract).
++                let gpu = unsafe { read_chunk(self.copy, at) };
++                if gpu == *was {
++                    continue;
++                }
++                // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
++                let cpu = unsafe { read_chunk(self.home, at) };
++                let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
++                for (i, ((gpu, cpu), was)) in words.enumerate() {
++                    if gpu != was {
++                        // SAFETY: the word lies in the pages, 8-aligned as they are.
++                        let to = unsafe { self.home.as_ptr().add(at + i * 8) };
++                        // SAFETY: as above.
++                        written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
++                        *was = *gpu;
++                    }
+                 }
+             }
+         }
+@@ -1250,19 +1384,26 @@ impl Copied {
          // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
          // read.
          unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
@@ -2169,7 +2275,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..426a6c6bbdea0f2313486cdcaed0ddc0
  }
  
  /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
-@@ -1899,4 +1964,59 @@ mod tests {
+@@ -1899,4 +2040,59 @@ mod tests {
              "the chunk read alone again"
          );
      }

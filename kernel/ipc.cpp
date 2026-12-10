@@ -169,21 +169,46 @@ Entry* g_names_all;    // [kMaxTasks][kMaxNames], shared
 uint32_t* g_rev_all;   // [kMaxTasks][kMaxPorts]: port id -> name index of its send/receive entry
 int g_task = -1;       // this process's task
 
-// Collects futex words to wake AFTER g->lock is released so SYS_futex(FUTEX_WAKE) never
-// runs inside the global critical section and woken threads don't convoy onto g->lock.
+void free_msg_storage(Msg* m);
+
+// Collects futex words to wake and message arena storage to free AFTER g->lock is
+// released so SYS_futex(FUTEX_WAKE) and shm::free/madvise never run inside the global
+// critical section and woken threads don't convoy onto g->lock.
 struct WakeBatch {
   static constexpr int kMax = 32;
-  std::atomic<uint32_t>* addrs[kMax];
+  struct Item {
+    std::atomic<uint32_t>* addr;
+    bool all;
+  };
+  Item items[kMax];
   int n = 0;
-  void push(std::atomic<uint32_t>* w) {
-    for (int i = 0; i < n; ++i)
-      if (addrs[i] == w) return;
-    if (n < kMax) addrs[n++] = w;
-    else shm::futex_wake_all(w);
+  Msg* free_head = nullptr;
+  void push(std::atomic<uint32_t>* w, bool all) {
+    for (int i = 0; i < n; ++i) {
+      if (items[i].addr == w) {
+        // Two wakes to the same futex in one hold (or an explicit wake_all): wake all.
+        items[i].all = true;
+        return;
+      }
+    }
+    if (n < kMax) items[n++] = {w, all};
+    else if (all) shm::futex_wake_all(w);
+    else shm::futex_wake_one(w);
+  }
+  void defer_free(Msg* m) {
+    m->next = free_head;
+    free_head = m;
   }
   void flush() {
-    for (int i = 0; i < n; ++i) shm::futex_wake_all(addrs[i]);
+    for (int i = 0; i < n; ++i) {
+      if (items[i].all) shm::futex_wake_all(items[i].addr);
+      else shm::futex_wake_one(items[i].addr);
+    }
     n = 0;
+    while (Msg* m = free_head) {
+      free_head = m->next;
+      free_msg_storage(m);
+    }
   }
 };
 thread_local WakeBatch* g_wakes = nullptr;
@@ -368,18 +393,22 @@ void post_hook(Port& p, uint32_t id) {
     }
   }
   t.events.fetch_add(1, std::memory_order_release);
-  if (t.waiters.load(std::memory_order_relaxed) > 0) {
-    if (g_wakes) g_wakes->push(&t.events);
-    else shm::futex_wake_all(&t.events);
+  uint32_t waiters = t.waiters.load(std::memory_order_relaxed);
+  if (waiters > 0) {
+    bool all = waiters > 1;
+    if (g_wakes) g_wakes->push(&t.events, all);
+    else if (all) shm::futex_wake_all(&t.events);
+    else shm::futex_wake_one(&t.events);
   }
 }
 
-void wake(uint32_t id) {
+void wake(uint32_t id, bool all) {
   Port& p = g->ports[id];
   p.seq.fetch_add(1, std::memory_order_release);
   if (p.waiters.load(std::memory_order_relaxed) > 0) {
-    if (g_wakes) g_wakes->push(&p.seq);
-    else shm::futex_wake_all(&p.seq);
+    if (g_wakes) g_wakes->push(&p.seq, all);
+    else if (all) shm::futex_wake_all(&p.seq);
+    else shm::futex_wake_one(&p.seq);
   }
   post_hook(p, id);
 }
@@ -437,7 +466,7 @@ void destroy_set(uint32_t set_id, bool wake_self = true) {
   s.alive = false;
   s.recv_task = -1;
   s.hook_task = -1;
-  if (wake_self) wake(set_id);
+  if (wake_self) wake(set_id, true);
   else s.seq.fetch_add(1, std::memory_order_release);
   free_port(set_id);
 }
@@ -544,7 +573,8 @@ void release_msg_rights(Msg* m, uint32_t done_descs) {
 void destroy_msg(Msg* m) {
   if (!m) return;
   release_msg_rights(m, m->ndesc);
-  free_msg_storage(m);
+  if (g_wakes) g_wakes->defer_free(m);
+  else free_msg_storage(m);
 }
 
 void enqueue(uint32_t id, Msg* m) {
@@ -560,7 +590,7 @@ void enqueue(uint32_t id, Msg* m) {
     char out[4200];
     int n = 0;
     uint32_t run = 0;
-    const int kStop = getenv("IDROID_LONG_STRINGS") ? 4100 : 180;
+    static const int kStop = getenv("IDROID_LONG_STRINGS") ? 4100 : 180;
     for (uint32_t i = 0; i < m->body_len && n < kStop; ++i) {
       uint8_t ch = m->body[i];
       bool pr = ch >= 0x20 && ch < 0x7f;
@@ -602,8 +632,8 @@ void enqueue(uint32_t id, Msg* m) {
     logf("ikernel: port %u backlog %u (receiver pid %d task %d, hook task %d, in %u sets, last id %#x)", id, p.count, rp,
          p.recv_task, p.hook_task, p.nsets, m->id);
   }
-  wake(id);
-  for (uint32_t i = 0; i < p.nsets; ++i) wake(p.sets[i]);
+  wake(id, false);
+  for (uint32_t i = 0; i < p.nsets; ++i) wake(p.sets[i], false);
 }
 
 // The receive right is gone: queued messages are destroyed, names holding send rights
@@ -692,7 +722,7 @@ void kill_port(uint32_t id, bool wake_self) {
     for (uint8_t i = 0; i < n; ++i) snap[i] = p.ref_tasks[i];
     for (uint8_t i = 0; i < n; ++i) kill_in_task(static_cast<uint32_t>(snap[i]));
   }
-  if (wake_self) wake(id);
+  if (wake_self) wake(id, true);
   else p.seq.fetch_add(1, std::memory_order_release);
   free_port(id);
 }
@@ -855,8 +885,9 @@ Msg* stage_msg_payload(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_
   Msg* m = alloc_msg();
   m->bits = bits & 0x80000000u;
   m->id = id;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
+  const proc::Cred& cr = proc::cred();
+  m->sender_uid = cr.euid;
+  m->sender_gid = cr.egid;
   const uint8_t* p = buf + 24;
   const uint8_t* end = buf + size;
   auto abort_stage = [&](uint32_t done_descs) -> Msg* {
@@ -980,11 +1011,13 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   m->bits = bits & 0x80000000u;
   m->id = id;
   m->sender_pid = g->tasks[g_task].pid;
-  m->sender_uid = proc::cred().euid;
-  m->sender_gid = proc::cred().egid;
+  const proc::Cred& cr = proc::cred();
+  m->sender_uid = cr.euid;
+  m->sender_gid = cr.egid;
   uint32_t local_disp = (bits >> 8) & 0x1F;
   if (local && !copyin(local, local_disp, &m->reply_port, &m->reply_right)) {
-    shm::free(m);
+    if (g_wakes) g_wakes->defer_free(m);
+    else shm::free(m);
     return MACH_SEND_INVALID_RIGHT;
   }
   if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
@@ -1202,9 +1235,8 @@ void finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint64_t 
   free_msg_storage(m);
 }
 
-uint32_t ready_port(uint32_t name, bool* bad) {
+uint32_t ready_port_entry(Entry* e, bool* bad) {
   *bad = false;
-  Entry* e = entry(name);
   if (!e) { *bad = true; return 0; }
   if (e->pset) {
     Port& s = g->ports[e->port];
@@ -1216,6 +1248,8 @@ uint32_t ready_port(uint32_t name, bool* bad) {
   return g->ports[e->port].head ? e->port : 0;
 }
 
+uint32_t ready_port(uint32_t name, bool* bad) { return ready_port_entry(entry(name), bad); }
+
 uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, int64_t timeout_ms,
                  uint32_t* out_size) {
   struct timespec deadline{};
@@ -1225,17 +1259,20 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
     deadline.tv_nsec += (timeout_ms % 1000) * 1000000;
     if (deadline.tv_nsec >= 1000000000) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000; }
   }
+  bool timed_out = false;
   while (true) {
     uint32_t seq = 0;
     Port* waitp_ptr = nullptr;
     Msg* got = nullptr;
     CopyoutMeta meta{};
+    bool large_report = false;
+    uint32_t large_need = 0, large_on = 0;
     {
       IpcHold h;
-      bool bad;
-      uint32_t id = ready_port(name, &bad);
-      if (bad) return MACH_RCV_INVALID_NAME;
       Entry* e = entry(name);
+      bool bad;
+      uint32_t id = ready_port_entry(e, &bad);
+      if (bad) return MACH_RCV_INVALID_NAME;
       Port& waitp = g->ports[e->port];
       if (id) {
         Port& p = g->ports[id];
@@ -1246,34 +1283,46 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
             // The message stays queued. The header gets the size to come back with
             // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
             // port it waits on: a receiver on a port set retries on that port.
-            if (cap >= 8) memcpy(buf + 4, &need, 4);
-            if ((options & 0x8) && cap >= 16) {
+            large_report = true;
+            large_need = need;
+            if (options & 0x8) {
               uint32_t idx = rev(g_task)[id];
-              uint32_t on = idx ? name_of(idx) : 0;
-              memcpy(buf + 12, &on, 4);
+              large_on = idx ? name_of(idx) : 0;
             }
-            *out_size = need;
+            // If another thread is sleeping on this port with a larger buffer, wake it
+            // so single-wake enqueue cannot strand it behind our unconsumed message.
+            if (waitp.waiters.load(std::memory_order_relaxed) > 0) {
+              waitp.seq.fetch_add(1, std::memory_order_release);
+              g_wakes->push(&waitp.seq, true);
+            }
+          } else {
+            p.head = m->next;
+            if (!p.head) p.tail = nullptr;
+            --p.count;
+            destroy_msg(m);
             return MACH_RCV_TOO_LARGE;
           }
+        } else {
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
-          destroy_msg(m);
-          return MACH_RCV_TOO_LARGE;
+          meta = prepare_copyout_msg(m, id);
+          *out_size = meta.size;
+          got = m;
         }
-        p.head = m->next;
-        if (!p.head) p.tail = nullptr;
-        --p.count;
-        meta = prepare_copyout_msg(m, id);
-        *out_size = meta.size;
-        got = m;
       } else {
         if (!waitp.alive && !e->pset) return MACH_RCV_PORT_DIED;
-        if (timeout_ms == 0) return MACH_RCV_TIMED_OUT;
+        if (timeout_ms == 0 || timed_out) return MACH_RCV_TIMED_OUT;
         waitp_ptr = &waitp;
         seq = waitp.seq.load(std::memory_order_relaxed);
         waitp.waiters.fetch_add(1, std::memory_order_relaxed);
       }
+    }
+    if (large_report) {
+      if (cap >= 8) memcpy(buf + 4, &large_need, 4);
+      if ((options & 0x8) && cap >= 16) memcpy(buf + 12, &large_on, 4);
+      *out_size = large_need;
+      return MACH_RCV_TOO_LARGE;
     }
     if (got) {
       finish_copyout_msg(got, meta, buf, options);
@@ -1289,7 +1338,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    if (!shm::wait(&waitp_ptr->seq, seq, left)) timed_out = true;
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -1879,7 +1928,7 @@ int port_insert_member(uint32_t name, uint32_t pset) {
   if (in_set(p, s->port)) return 0;
   list_add(set.members, set.nmembers, set.cap_members, e->port);
   list_add(p.sets, p.nsets, p.cap_sets, s->port);
-  if (p.head) wake(s->port);
+  if (p.head) wake(s->port, true);
   return 0;
 }
 
@@ -1913,7 +1962,7 @@ int port_move_member(uint32_t member, uint32_t after) {
   if (!in_set(p, s->port)) {
     list_add(set.members, set.nmembers, set.cap_members, e->port);
     list_add(p.sets, p.nsets, p.cap_sets, s->port);
-    if (p.head) wake(s->port);
+    if (p.head) wake(s->port, true);
   }
   return 0;
 }
@@ -1986,22 +2035,24 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 }
 
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr) {
-  IpcHold h;
-  Entry* e = entry(name);
-  if (!e) return 15;
-  uint32_t cnt;
+  uint32_t cnt = 0;
   memcpy(&cnt, reinterpret_cast<void*>(count_ptr), 4);
   int32_t out[10] = {};
   uint32_t n = 1;
-  Port& p = g->ports[e->port == kDead ? 0 : e->port];
-  switch (flavor) {
-    case 1: out[0] = 1024; break;
-    case 2:
-      out[0] = static_cast<int32_t>(p.nsets);  // mps_pset: how many sets contain it
-      out[1] = static_cast<int32_t>(p.seqno);
-      out[2] = static_cast<int32_t>(p.mscount); out[3] = 1024; out[4] = static_cast<int32_t>(p.count);
-      out[6] = p.srights > 0; out[8] = p.ns_notify != 0; n = 10; break;
-    default: break;
+  {
+    IpcHold h;
+    Entry* e = entry(name);
+    if (!e) return 15;
+    Port& p = g->ports[e->port == kDead ? 0 : e->port];
+    switch (flavor) {
+      case 1: out[0] = 1024; break;
+      case 2:
+        out[0] = static_cast<int32_t>(p.nsets);  // mps_pset: how many sets contain it
+        out[1] = static_cast<int32_t>(p.seqno);
+        out[2] = static_cast<int32_t>(p.mscount); out[3] = 1024; out[4] = static_cast<int32_t>(p.count);
+        out[6] = p.srights > 0; out[8] = p.ns_notify != 0; n = 10; break;
+      default: break;
+    }
   }
   if (n > cnt) n = cnt;
   memcpy(reinterpret_cast<void*>(info), out, n * 4);

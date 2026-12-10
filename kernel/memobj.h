@@ -46,11 +46,17 @@ bool on_write_fault(uint64_t addr);
 // was unprotected.
 bool prepare_write(uint64_t addr, uint64_t len);
 
-// Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
+// Keeps the per-process VMA cache and shared mapping refcounts in sync with unmaps,
+// overwrites, mprotect, fork, exec, and process exit.
 void on_unmap(uint64_t addr, uint64_t len);
 void on_protect(uint64_t addr, uint64_t len, int new_prot);
 void reset_local();
 void reset_lock_after_fork();
+void on_fork_prepare();
+void on_fork_parent(bool ok);
+void on_fork_child();
+void discard_local_after_fork();
+void on_process_exit();
 
 // Returns the logical guest protection for `addr` (restoring PROT_WRITE if `addr` is
 // temporarily write-protected for CoW). O(1) fast exit when no CoW mappings exist.

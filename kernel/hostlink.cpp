@@ -12,10 +12,13 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #ifdef __aarch64__
 #include <arm_neon.h>
@@ -38,6 +41,88 @@ constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
+
+// Abstract AF_UNIX socket prefix (without leading '@'), inherited across fork().
+char g_sock_prefix[96] = {};
+
+bool use_unix_hostlink() { return g_sock_prefix[0] != '\0'; }
+bool hostlink_enabled() { return use_unix_hostlink() || g_port > 0; }
+
+// Creates and listens on one hostlink channel: abstract AF_UNIX @<prefix>.<suffix> when
+// --panel-socket is set, or 127.0.0.1:(g_port + tcp_offset) when falling back to TCP.
+int listen_host_channel(const char* suffix, int tcp_offset, bool nonblock) {
+  if (!hostlink_enabled()) return -1;
+  const int backlog = nonblock ? 1 : 4;
+  const int type = SOCK_STREAM | SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+  if (use_unix_hostlink()) {
+    sockaddr_un sa{};
+    sa.sun_family = AF_UNIX;
+    const int n = snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "%s.%s", g_sock_prefix, suffix);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(sa.sun_path) - 1) {
+      logf("ikernel: %s link: abstract socket name too long", suffix);
+      return -1;
+    }
+    const socklen_t sa_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + static_cast<size_t>(n));
+    int ls = socket(AF_UNIX, type, 0);
+    if (ls < 0 || bind(ls, reinterpret_cast<const sockaddr*>(&sa), sa_len) != 0 || listen(ls, backlog) != 0) {
+      logf("ikernel: %s link: cannot listen on @%s.%s: errno %d", suffix, g_sock_prefix, suffix, errno);
+      if (ls >= 0) close(ls);
+      return -1;
+    }
+    logf("ikernel: %s link on @%s.%s", suffix, g_sock_prefix, suffix);
+    return ls;
+  }
+  const int port = g_port + tcp_offset;
+  int ls = socket(AF_INET, type, 0);
+  int one = 1;
+  if (ls >= 0) setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(static_cast<uint16_t>(port));
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ls < 0 || bind(ls, reinterpret_cast<const sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, backlog) != 0) {
+    logf("ikernel: %s link: cannot listen on 127.0.0.1:%d: errno %d", suffix, port, errno);
+    if (ls >= 0) close(ls);
+    return -1;
+  }
+  logf("ikernel: %s link on 127.0.0.1:%d", suffix, port);
+  return ls;
+}
+
+// Accepts one peer from a hostlink listener. For AF_UNIX, enforces SO_PEERCRED UID == getuid()
+// and closes unauthorized peers immediately; for TCP, enables TCP_NODELAY.
+int accept_host_channel(int ls, bool is_unix, bool nonblock) {
+  const int flags = SOCK_CLOEXEC | (nonblock ? SOCK_NONBLOCK : 0);
+  while (true) {
+    int fd = accept4(ls, nullptr, nullptr, flags);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (is_unix) {
+      struct ucred cred{};
+      cred.pid = -1;
+      cred.uid = static_cast<uid_t>(-1);
+      cred.gid = static_cast<gid_t>(-1);
+      socklen_t len = sizeof cred;
+      if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 ||
+          len != sizeof cred || cred.uid != getuid()) {
+        logf("ikernel: hostlink: rejected peer uid=%u (expected %u)",
+             static_cast<unsigned>(cred.uid), static_cast<unsigned>(getuid()));
+        close(fd);
+        if (nonblock) {
+          errno = EAGAIN;
+          return -1;
+        }
+        continue;
+      }
+    } else {
+      int one = 1;
+      setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    }
+    return fd;
+  }
+}
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
@@ -187,8 +272,6 @@ uint64_t scan(std::vector<uint8_t>* out, uint32_t* width, uint32_t* height) {
 void* serve_client(void* arg) {
   PanelClient client{static_cast<int>(reinterpret_cast<intptr_t>(arg))};
   const int fd = client.fd;
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   pthread_mutex_lock(&g_lock);
   uint32_t seen = g_changes - 1;  // the picture as it is counts as a change
   uint32_t seen_host = g_host_changes;
@@ -245,26 +328,12 @@ void* serve_client(void* arg) {
 }
 
 void* listen_main(void*) {
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(static_cast<uint16_t>(g_port));
-  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
-    // Another process has the panel (a second framebuffer client), or no network.
-    logf("ikernel: panel link: cannot listen on 127.0.0.1:%d: errno %d", g_port, errno);
-    if (ls >= 0) close(ls);
-    return nullptr;
-  }
-  logf("ikernel: panel link on 127.0.0.1:%d", g_port);
+  const bool is_unix = use_unix_hostlink();
+  int ls = listen_host_channel("panel", 0, false);
+  if (ls < 0) return nullptr;
   while (true) {
-    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
+    int fd = accept_host_channel(ls, is_unix, false);
+    if (fd < 0) break;
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, serve_client, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
       close(fd);
@@ -284,23 +353,8 @@ constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 // client. Ends when the guest has closed the device.
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: audio link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 1, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: audio link on 127.0.0.1:%d", g_port + 1);
-    }
-  }
+  const bool is_unix = use_unix_hostlink();
+  int ls = listen_host_channel("audio", 1, true);
   uint32_t format[4] = {};      // the driver's first record; format[0] == 0: not seen yet
   size_t may_lag = 0;           // bytes a client may be behind before it loses cycles (200 ms)
   int client = -1;
@@ -343,11 +397,9 @@ void* audio_main(void* arg) {
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
     if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      int fd = accept_host_channel(ls, is_unix, true);
       if (fd >= 0) {  // the newcomer is the client
         drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
         client_has_format = false;
       }
@@ -392,23 +444,8 @@ constexpr size_t kMicMaxLagBytes = kMicSampleRate * kMicFrameBytes / 10;
 
 void* audio_in_main(void* arg) {
   const int out = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 3));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: mic link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 3, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: mic link on 127.0.0.1:%d", g_port + 3);
-    }
-  }
+  const bool is_unix = use_unix_hostlink();
+  int ls = listen_host_channel("mic", 3, true);
   const uint32_t hdr[4] = {kMicMagic, kMicSampleRate, kMicChannels, kMicBits};
   int client = -1;
   size_t hdr_sent = 0;
@@ -463,11 +500,9 @@ void* audio_in_main(void* arg) {
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
     }
     if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      int fd = accept_host_channel(ls, is_unix, true);
       if (fd >= 0) {
         drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         client = fd;
         hdr_sent = 0;
       }
@@ -602,8 +637,6 @@ void hw_publish_sensor(const SensorSample& sample) {
 
 void* hw_client_main(void* arg) {
   const int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;
@@ -647,25 +680,12 @@ void* hw_client_main(void* arg) {
 }
 
 void* hw_listen_main(void*) {
-  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  int one = 1;
-  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_port = htons(static_cast<uint16_t>(g_port + 4));
-  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
-    logf("ikernel: hw link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 4, errno);
-    if (ls >= 0) close(ls);
-    return nullptr;
-  }
-  logf("ikernel: hw link on 127.0.0.1:%d", g_port + 4);
+  const bool is_unix = use_unix_hostlink();
+  int ls = listen_host_channel("hw", 4, false);
+  if (ls < 0) return nullptr;
   while (true) {
-    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
-    if (fd < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
+    int fd = accept_host_channel(ls, is_unix, false);
+    if (fd < 0) break;
     pthread_t thread;
     if (create_host_thread(&thread, nullptr, hw_client_main, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
       close(fd);
@@ -687,23 +707,8 @@ void* camera_main(void* arg) {
   const int guest = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int big = 2 << 20;
   setsockopt(guest, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
-  int ls = -1;
-  if (g_port > 0) {
-    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    int one = 1;
-    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons(static_cast<uint16_t>(g_port + 5));
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
-      logf("ikernel: camera link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 5, errno);
-      if (ls >= 0) close(ls);
-      ls = -1;
-    } else {
-      logf("ikernel: camera link on 127.0.0.1:%d", g_port + 5);
-    }
-  }
+  const bool is_unix = use_unix_hostlink();
+  int ls = listen_host_channel("camera", 5, true);
 
   int client = -1;
   std::vector<uint8_t> to_client;
@@ -807,11 +812,9 @@ void* camera_main(void* arg) {
       }
     }
     if (fds[1].revents & POLLIN) {
-      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      int fd = accept_host_channel(ls, is_unix, true);
       if (fd >= 0) {
         drop_client();
-        int one = 1;
-        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
         client = fd;
         if (has_active_cmd) to_client.insert(to_client.end(), last_cmd, last_cmd + 16);
@@ -1034,8 +1037,24 @@ bool net_state_get_or_refresh(int64_t now_sec, int64_t max_age_sec,
   return true;
 }
 
+void set_socket_prefix(const char* prefix) {
+  if (!prefix || !prefix[0] || strcmp(prefix, "none") == 0) {
+    g_sock_prefix[0] = '\0';
+    return;
+  }
+  if (prefix[0] == '@') ++prefix;
+  const size_t n = strlen(prefix);
+  if (n == 0 || n >= sizeof(g_sock_prefix)) {
+    g_sock_prefix[0] = '\0';
+    return;
+  }
+  memcpy(g_sock_prefix, prefix, n + 1);
+}
+
+bool has_socket_prefix() { return use_unix_hostlink(); }
+
 void start() {
-  if (g_port <= 0 || g_started.exchange(true)) return;
+  if (!hostlink_enabled() || g_started.exchange(true)) return;
   pthread_t t;
   pthread_attr_t attr;
   pthread_attr_init(&attr);
@@ -1061,7 +1080,7 @@ void set_scanout(bool (*lock)(Picture*), void (*unlock)()) {
 }
 
 void changed(bool shown_by_host) {
-  if (g_port <= 0) return;
+  if (!hostlink_enabled()) return;
   start();
   pthread_mutex_lock(&g_lock);
   ++g_changes;

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -54,6 +56,7 @@ constexpr uint32_t kIOGPUConfigSharedMemory = 0x20;  // u64: the shared memory's
 // wire's version 3 in crates/reims-vgpu-graphics/include/reims_graphics_wire.h).
 constexpr uint32_t kRgfxClient = 0x52474658;  // 'RGFX'
 constexpr uint32_t kRgfxSelectorMap = 1;
+constexpr uint32_t kRgfxSelDoorbell = 0;
 constexpr uint32_t kRgfxSelFeatures = 3;
 constexpr uint32_t kRgfxSelOpenContext = 0x100;
 constexpr uint32_t kRgfxSelFree = 0x102;
@@ -172,9 +175,24 @@ std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
 
+// Ref-counted mapping of the per-client fast-path page shared with gpu-host so concurrent
+// WaitCompletions/Doorbell threads never observe a munmap during end_client().
+struct ShmMapping {
+  gpulink::ClientShm* ptr = nullptr;
+  int fd = -1;
+  std::mutex bell_lock;
+  std::atomic<bool> local_closed{false};
+  ShmMapping(gpulink::ClientShm* p, int f) : ptr(p), fd(f) {}
+  ~ShmMapping() {
+    if (ptr) munmap(ptr, gpulink::kClientShmSize);
+    if (fd >= 0) ::close(fd);
+  }
+};
+
 // This process's client at the host (g_lock).
 uint64_t g_client = 0, g_key = 0;
 int g_region_fd = -1;
+std::shared_ptr<ShmMapping> g_shm;
 std::vector<int> g_idle, g_busy;  // its connections
 uint32_t g_generation = 0;        // bumped at the client's end: a connection of before is stale
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
@@ -209,7 +227,9 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
-  std::vector<uint8_t> packet(sizeof rp + gpulink::kStructMax);
+  thread_local std::vector<uint8_t> packet;
+  if (packet.size() < sizeof rp + gpulink::kStructMax)
+    packet.resize(sizeof rp + gpulink::kStructMax);
   iovec in = {packet.data(), packet.size()};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];
   msghdr reply{};
@@ -262,14 +282,49 @@ int take_connection(uint32_t* generation) {
     return -1;
   }
   if (!g_client) {
+    // Negotiate the optional 4 KiB shared-memory fast-path page right after kOpen.
+    // Backwards-compatible: an older host returns kIOReturnUnsupported and we fall back to RPC.
+    gpulink::Request shm_rq{};
+    shm_rq.magic = gpulink::kMagic;
+    shm_rq.op = gpulink::kClientShm;
+    gpulink::Reply shm_rp{};
+    std::vector<uint8_t> shm_bytes;
+    int shm_fd = -1;
+    if (!exchange(fd, shm_rq, nullptr, shm_rp, shm_bytes, &shm_fd)) {
+      if (shm_fd >= 0) ::close(shm_fd);
+      ::close(region);
+      ::close(fd);
+      return -1;
+    }
+    std::shared_ptr<ShmMapping> shm;
+    if (shm_rp.result == 0 && shm_fd >= 0) {
+      void* map = mmap(nullptr, gpulink::kClientShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+      if (map != MAP_FAILED)
+        shm = std::make_shared<ShmMapping>(static_cast<gpulink::ClientShm*>(map), shm_fd);
+      else
+        ::close(shm_fd);
+    } else if (shm_fd >= 0) {
+      ::close(shm_fd);
+    }
     g_client = rp.client;
     g_key = rp.key;
     g_region_fd = region;
+    g_shm = std::move(shm);
   } else if (region >= 0) {
     ::close(region);
   }
   g_busy.push_back(fd);
   return fd;
+}
+
+bool host_socket_gone(uint32_t generation) {
+  std::lock_guard<std::mutex> hold(g_lock);
+  if (generation != g_generation) return true;
+  int fd = !g_idle.empty() ? g_idle.back() : (!g_busy.empty() ? g_busy.back() : -1);
+  if (fd < 0) return true;
+  pollfd p{fd, 0, 0};
+  if (poll(&p, 1, 0) < 0) return false;
+  return (p.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 }
 
 void give_connection(int fd, uint32_t generation, bool good) {
@@ -285,6 +340,12 @@ void give_connection(int fd, uint32_t generation, bool good) {
 // The client's end here (g_lock held): its connections closed, which is its close at the
 // host, the calls in flight on them let go. The window's range is the caller's to drop.
 void end_client() {
+  if (g_shm) {
+    g_shm->local_closed.store(true, std::memory_order_release);
+    g_shm->ptr->wake_seq.fetch_add(1, std::memory_order_seq_cst);
+    shm::futex_wake_all(&g_shm->ptr->wake_seq);
+    g_shm.reset();
+  }
   for (int fd : g_idle) ::close(fd);
   g_idle.clear();
   // A call in flight holds its connection, and closes it as it returns.
@@ -341,6 +402,79 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
       struct_in.size() > gpulink::kStructMax)
     return kIOReturnBadArgument;
+  if (op == gpulink::kMethod && selector == kRgfxSelDoorbell && in.size() == 1 &&
+      out.empty() && struct_in.empty() && in[0] != 0 && in[0] <= UINT32_MAX) {
+    std::shared_ptr<ShmMapping> shm;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      shm = g_shm;
+    }
+    if (shm && !shm->local_closed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> bell(shm->bell_lock);
+      auto* s = shm->ptr;
+      if (!shm->local_closed.load(std::memory_order_acquire) &&
+          s->closed.load(std::memory_order_acquire) == 0) {
+        const uint32_t prod = s->bell_prod.load(std::memory_order_relaxed);
+        const uint32_t cons = s->bell_cons.load(std::memory_order_acquire);
+        if (prod - cons < gpulink::kDoorbellRingSize) {
+          s->bell_ring[prod & gpulink::kDoorbellRingMask] = static_cast<uint32_t>(in[0]);
+          s->bell_prod.store(prod + 1, std::memory_order_release);
+          std::atomic_thread_fence(std::memory_order_seq_cst);
+          if (s->bell_sleeping.load(std::memory_order_relaxed) != 0) {
+            s->bell_seq.fetch_add(1, std::memory_order_seq_cst);
+            shm::futex_wake_one(&s->bell_seq);
+          }
+          return 0;
+        }
+      }
+    }
+  }
+  if (op == gpulink::kMethod && selector == kRgfxSelWaitCompletions &&
+      (in.size() == 1 || in.size() == 2) && out.size() == 1 && struct_in.empty()) {
+    std::shared_ptr<ShmMapping> shm;
+    uint32_t generation = 0;
+    {
+      std::lock_guard<std::mutex> hold(g_lock);
+      shm = g_shm;
+      generation = g_generation;
+    }
+    if (shm) {
+      auto* s = shm->ptr;
+      for (;;) {
+        const uint32_t seq = s->wake_seq.load(std::memory_order_acquire);
+        const uint64_t wakes = s->wakes.load(std::memory_order_acquire);
+        const bool closed = shm->local_closed.load(std::memory_order_acquire) ||
+                            s->closed.load(std::memory_order_acquire) != 0;
+        if (closed) {
+          out[0] = wakes;
+          return kIOReturnNotOpen;
+        }
+        if (wakes != in[0]) {
+          out[0] = wakes;
+          return 0;
+        }
+        constexpr int64_t kWaitTimeoutNs = 200LL * 1000 * 1000;
+        const bool woken = shm::wait(&s->wake_seq, seq, kWaitTimeoutNs);
+        if (!woken) {
+          const uint64_t wakes_now = s->wakes.load(std::memory_order_acquire);
+          const bool closed_now = shm->local_closed.load(std::memory_order_acquire) ||
+                                  s->closed.load(std::memory_order_acquire) != 0;
+          if (closed_now) {
+            out[0] = wakes_now;
+            return kIOReturnNotOpen;
+          }
+          if (wakes_now != in[0]) {
+            out[0] = wakes_now;
+            return 0;
+          }
+          if (host_socket_gone(generation)) {
+            out[0] = wakes_now;
+            return kIOReturnNotOpen;
+          }
+        }
+      }
+    }
+  }
   if (selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod) {
     // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
     // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
@@ -528,6 +662,11 @@ void reset_after_fork() {
     g_busy.clear();
     if (g_region_fd >= 0) ::close(g_region_fd);
     g_region_fd = -1;
+    if (g_shm) {
+      if (g_shm->ptr) munmap(g_shm->ptr, gpulink::kClientShmSize);
+      if (g_shm->fd >= 0) ::close(g_shm->fd);
+    }
+    new (&g_shm) std::shared_ptr<ShmMapping>();
     g_client = g_key = 0;
     g_blocks.clear();
   }

@@ -14,8 +14,6 @@ import android.media.MediaRecorder;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -28,13 +26,15 @@ import java.nio.ByteOrder;
 final class AudioLink {
     static final int PORT = PanelLink.PORT + 1;
     static final int MIC_PORT = PanelLink.PORT + 3;
+    static final String SOCKET_SUFFIX = "audio";
+    static final String MIC_SOCKET_SUFFIX = "mic";
     private static final int FORMAT = 0x55414449;      // 'IDAU'
     private static final int MIC_FORMAT = 0x494D4449;  // 'IDMI'
 
     private final Context context;
     private volatile boolean running = true;
-    private volatile Socket socket;
-    private volatile Socket micSocket;
+    private volatile HostSocket socket;
+    private volatile HostSocket micSocket;
     private Thread thread;
     private Thread micThread;
 
@@ -57,14 +57,10 @@ final class AudioLink {
 
     void stop() {
         running = false;
-        Socket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
-        Socket ms = micSocket;
-        if (ms != null) {
-            try { ms.close(); } catch (IOException ignored) { }
-        }
+        HostSocket s = socket;
+        if (s != null) s.close();
+        HostSocket ms = micSocket;
+        if (ms != null) ms.close();
         if (thread != null) thread.interrupt();
         if (micThread != null) micThread.interrupt();
     }
@@ -73,9 +69,7 @@ final class AudioLink {
         byte[] header = new byte[16];
         while (running) {
             AudioTrack track = null;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
                 socket = s;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
@@ -160,9 +154,7 @@ final class AudioLink {
                 continue;
             }
             AudioRecord record = null;
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", MIC_PORT), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(MIC_SOCKET_SUFFIX, MIC_PORT)) {
                 micSocket = s;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);

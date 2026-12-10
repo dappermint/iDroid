@@ -21,6 +21,7 @@ final class DisplayLink {
     private static boolean load() {
         try {
             System.loadLibrary("idroidpanel");
+            setSocketName(BuildConfig.DISPLAY_SOCKET);
             return true;
         } catch (Throwable t) {
             return false;
@@ -53,6 +54,8 @@ final class DisplayLink {
     static synchronized void frameRate(PanelView view, float hz) {
         if (view == owner) setFrameRate(hz);
     }
+
+    private static native void setSocketName(String name);
 
     private static native void setSurface(Surface surface);
 

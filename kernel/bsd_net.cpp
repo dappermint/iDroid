@@ -20,6 +20,7 @@
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -294,7 +295,36 @@ struct FdMeta {
 };
 
 constexpr int kMaxTrackedFds = 4096;
-FdMeta g_fds[kMaxTrackedFds];
+constexpr int kFdChunkShift = 8;
+constexpr int kFdChunkSize = 1 << kFdChunkShift;  // 256
+constexpr int kFdChunkMask = kFdChunkSize - 1;
+constexpr int kFdChunks = kMaxTrackedFds >> kFdChunkShift;  // 16
+constexpr size_t kFdChunkBytes = (sizeof(FdMeta) * kFdChunkSize + 4095) & ~size_t{4095};
+// Lazy 2-level slab: non-networking daemons carry 128 B instead of 144 KiB in .bss
+// and skip g_lock in on_close()/on_dup()/meta_snapshot() via g_fds_any.
+FdMeta* g_fd_chunks[kFdChunks];
+std::atomic<bool> g_fds_any{false};
+
+// Lock held. Returns nullptr if fd is out of range or its chunk has not been allocated.
+FdMeta* fd_meta_get(int fd) {
+  if (fd < 0 || fd >= kMaxTrackedFds) return nullptr;
+  FdMeta* chunk = g_fd_chunks[fd >> kFdChunkShift];
+  return chunk ? &chunk[fd & kFdChunkMask] : nullptr;
+}
+
+// Lock held. Lazily allocates the chunk for fd on first socket/network fd use.
+FdMeta* fd_meta_ensure(int fd) {
+  if (fd < 0 || fd >= kMaxTrackedFds) return nullptr;
+  int c = fd >> kFdChunkShift;
+  if (!g_fd_chunks[c]) {
+    void* p = mmap(nullptr, kFdChunkBytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    g_fd_chunks[c] = static_cast<FdMeta*>(p);
+    g_fds_any.store(true, std::memory_order_release);
+  }
+  return &g_fd_chunks[c][fd & kFdChunkMask];
+}
 
 // NECP per-client and per-fd state (all-zero initialized so the table lives in .bss).
 constexpr int kMaxNecpFds = 32;
@@ -769,20 +799,23 @@ void maybe_redirect_dns_outbound(int fd, struct sockaddr_storage* lsa, socklen_t
 
   if (redirected && fd >= 0 && fd < kMaxTrackedFds) {
     Hold h(g_lock);
-    FdMeta& m = g_fds[fd];
-    m.dns_redirected = true;
-    m.dns_orig_family = orig_fam;
-    m.dns_orig_port = orig_port;
-    memcpy(m.dns_orig_addr, orig_addr, 16);
+    if (FdMeta* m = fd_meta_ensure(fd)) {
+      m->dns_redirected = true;
+      m->dns_orig_family = orig_fam;
+      m->dns_orig_port = orig_port;
+      memcpy(m->dns_orig_addr, orig_addr, 16);
+    }
   }
 }
 
 void maybe_restore_dns_inbound(int fd, struct sockaddr_storage* lsa, socklen_t* llen) {
-  if (fd < 0 || fd >= kMaxTrackedFds) return;
-  FdMeta snap;
+  if (fd < 0 || fd >= kMaxTrackedFds || !g_fds_any.load(std::memory_order_acquire)) return;
+  FdMeta snap{};
   {
     Hold h(g_lock);
-    snap = g_fds[fd];
+    FdMeta* m = fd_meta_get(fd);
+    if (!m) return;
+    snap = *m;
   }
   if (!snap.dns_redirected) return;
   HostNet hn = get_host_net();
@@ -851,9 +884,10 @@ int linux_msg_flags_to_darwin(int lflags) {
 }
 
 FdMeta meta_snapshot(int fd) {
-  if (fd < 0 || fd >= kMaxTrackedFds) return {};
+  if (fd < 0 || fd >= kMaxTrackedFds || !g_fds_any.load(std::memory_order_acquire)) return {};
   Hold h(g_lock);
-  return g_fds[fd];
+  FdMeta* m = fd_meta_get(fd);
+  return m ? *m : FdMeta{};
 }
 
 // ---- Helper: build Darwin sockaddr_dl --------------------------------------------------
@@ -1354,10 +1388,12 @@ Sys socket(const uint64_t* a) {
     if (fd < 0) return Sys::fail(d::err(errno));
     if (fd < kMaxTrackedFds) {
       Hold h(g_lock);
-      g_fds[fd] = {};
-      g_fds[fd].kind = SockKind::kSysEvent;
-      g_fds[fd].darwin_family = kDAfSystem;
-      g_fds[fd].sock_type = static_cast<uint8_t>(type);
+      if (FdMeta* m = fd_meta_ensure(fd)) {
+        *m = {};
+        m->kind = SockKind::kSysEvent;
+        m->darwin_family = kDAfSystem;
+        m->sock_type = static_cast<uint8_t>(type);
+      }
     }
     return Sys::ok(static_cast<uint64_t>(fd));
   }
@@ -1376,10 +1412,12 @@ Sys socket(const uint64_t* a) {
     }
     if (fds[0] < kMaxTrackedFds) {
       Hold h(g_lock);
-      g_fds[fds[0]] = {};
-      g_fds[fds[0]].kind = (dom == kDAfRoute) ? SockKind::kRoute : SockKind::kSysControl;
-      g_fds[fds[0]].darwin_family = static_cast<uint8_t>(dom);
-      g_fds[fds[0]].sock_type = static_cast<uint8_t>(type);
+      if (FdMeta* m = fd_meta_ensure(fds[0])) {
+        *m = {};
+        m->kind = (dom == kDAfRoute) ? SockKind::kRoute : SockKind::kSysControl;
+        m->darwin_family = static_cast<uint8_t>(dom);
+        m->sock_type = static_cast<uint8_t>(type);
+      }
     }
     ILOG(kTrap, "  socket %s (inert) -> fd %d", dom == kDAfRoute ? "PF_ROUTE" : "PF_SYSTEM_CTL", fds[0]);
     return Sys::ok(static_cast<uint64_t>(fds[0]));
@@ -1399,10 +1437,12 @@ Sys socket(const uint64_t* a) {
 
   if (fd < kMaxTrackedFds) {
     Hold h(g_lock);
-    g_fds[fd] = {};
-    g_fds[fd].kind = SockKind::kNormal;
-    g_fds[fd].darwin_family = static_cast<uint8_t>(dom);
-    g_fds[fd].sock_type = static_cast<uint8_t>(type);
+    if (FdMeta* m = fd_meta_ensure(fd)) {
+      *m = {};
+      m->kind = SockKind::kNormal;
+      m->darwin_family = static_cast<uint8_t>(dom);
+      m->sock_type = static_cast<uint8_t>(type);
+    }
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -1423,11 +1463,11 @@ Sys socketpair(const uint64_t* a) {
   }
   Hold h(g_lock);
   for (int i = 0; i < 2; ++i) {
-    if (fds[i] >= 0 && fds[i] < kMaxTrackedFds) {
-      g_fds[fds[i]] = {};
-      g_fds[fds[i]].kind = SockKind::kNormal;
-      g_fds[fds[i]].darwin_family = static_cast<uint8_t>(dom);
-      g_fds[fds[i]].sock_type = static_cast<uint8_t>(type);
+    if (FdMeta* m = fd_meta_ensure(fds[i])) {
+      *m = {};
+      m->kind = SockKind::kNormal;
+      m->darwin_family = static_cast<uint8_t>(dom);
+      m->sock_type = static_cast<uint8_t>(type);
     }
   }
   return Sys::ok();
@@ -1466,11 +1506,13 @@ Sys accept(const uint64_t* a) {
   FdMeta parent = meta_snapshot(fd);
   if (cfd < kMaxTrackedFds) {
     Hold h(g_lock);
-    g_fds[cfd] = {};
-    g_fds[cfd].kind = SockKind::kNormal;
-    g_fds[cfd].darwin_family = parent.darwin_family;
-    g_fds[cfd].sock_type = parent.sock_type;
-    g_fds[cfd].nosigpipe = parent.nosigpipe;
+    if (FdMeta* m = fd_meta_ensure(cfd)) {
+      *m = {};
+      m->kind = SockKind::kNormal;
+      m->darwin_family = parent.darwin_family;
+      m->sock_type = parent.sock_type;
+      m->nosigpipe = parent.nosigpipe;
+    }
   }
 
   if (a[1] && a[2]) {
@@ -1502,8 +1544,10 @@ Sys connect(const uint64_t* a) {
   if (int e = darwin_to_linux_sockaddr(dsa, dlen, &lsa, &llen, &dirfd)) return Sys::fail(e);
 
   if (lsa.ss_family == AF_UNSPEC && fd >= 0 && fd < kMaxTrackedFds) {
-    Hold h(g_lock);
-    g_fds[fd].dns_redirected = false;
+    if (g_fds_any.load(std::memory_order_acquire)) {
+      Hold h(g_lock);
+      if (FdMeta* m = fd_meta_get(fd)) m->dns_redirected = false;
+    }
   } else {
     maybe_redirect_dns_outbound(fd, &lsa, &llen);
   }
@@ -1519,7 +1563,7 @@ Sys connectx(const uint64_t* a) {
 
   if (ep.sae_srcif && fd >= 0 && fd < kMaxTrackedFds) {
     Hold h(g_lock);
-    g_fds[fd].bound_if = ep.sae_srcif;
+    if (FdMeta* m = fd_meta_ensure(fd)) m->bound_if = ep.sae_srcif;
   }
 
   // Optional source bind.
@@ -1800,7 +1844,7 @@ Sys setsockopt(const uint64_t* a) {
         int v = 0;
         if (read_int(&v) && fd >= 0 && fd < kMaxTrackedFds) {
           Hold h(g_lock);
-          g_fds[fd].nosigpipe = (v != 0);
+          if (FdMeta* m = fd_meta_ensure(fd)) m->nosigpipe = (v != 0);
         }
         return Sys::ok();
       }
@@ -1878,8 +1922,10 @@ Sys setsockopt(const uint64_t* a) {
         if (!read_int(&on)) return Sys::fail(d::EINVAL_);
         if (fd >= 0 && fd < kMaxTrackedFds) {
           Hold h(g_lock);
-          if (name == kDIpRecvIf) g_fds[fd].ip_recvif = (on != 0);
-          if (name == kDIpPktInfo) g_fds[fd].ip_pktinfo = (on != 0);
+          if (FdMeta* m = fd_meta_ensure(fd)) {
+            if (name == kDIpRecvIf) m->ip_recvif = (on != 0);
+            if (name == kDIpPktInfo) m->ip_pktinfo = (on != 0);
+          }
         }
         int enable = (on != 0) ? 1 : 0;
         return host(::setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enable, sizeof enable));
@@ -1888,7 +1934,7 @@ Sys setsockopt(const uint64_t* a) {
         int ifidx = 0;
         if (read_int(&ifidx) && fd >= 0 && fd < kMaxTrackedFds) {
           Hold h(g_lock);
-          g_fds[fd].bound_if = static_cast<uint32_t>(ifidx);
+          if (FdMeta* m = fd_meta_ensure(fd)) m->bound_if = static_cast<uint32_t>(ifidx);
         }
         return Sys::ok();
       }
@@ -1929,7 +1975,7 @@ Sys setsockopt(const uint64_t* a) {
         if (!read_int(&on)) return Sys::fail(d::EINVAL_);
         if (fd >= 0 && fd < kMaxTrackedFds) {
           Hold h(g_lock);
-          g_fds[fd].ipv6_recv_pktinfo = (on != 0);
+          if (FdMeta* m = fd_meta_ensure(fd)) m->ipv6_recv_pktinfo = (on != 0);
         }
         return host(::setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof on));
       }
@@ -1937,7 +1983,7 @@ Sys setsockopt(const uint64_t* a) {
         int ifidx = 0;
         if (read_int(&ifidx) && fd >= 0 && fd < kMaxTrackedFds) {
           Hold h(g_lock);
-          g_fds[fd].bound_if = static_cast<uint32_t>(ifidx);
+          if (FdMeta* m = fd_meta_ensure(fd)) m->bound_if = static_cast<uint32_t>(ifidx);
         }
         return Sys::ok();
       }
@@ -2406,14 +2452,19 @@ Sys necp_open(const uint64_t* a) {
     close(fd);
     return Sys::fail(d::ENOMEM_);
   }
+  if (fd < kMaxTrackedFds) {
+    FdMeta* m = fd_meta_ensure(fd);
+    if (!m) {
+      close(fd);
+      return Sys::fail(d::ENOMEM_);
+    }
+    *m = {};
+    m->kind = SockKind::kNecp;
+    m->necp_slot_p1 = static_cast<uint8_t>(slot + 1);
+  }
   g_necp[slot].used = true;
   g_necp[slot].refs = 1;
   for (auto& c : g_necp[slot].clients) c.used = false;
-  if (fd < kMaxTrackedFds) {
-    g_fds[fd] = {};
-    g_fds[fd].kind = SockKind::kNecp;
-    g_fds[fd].necp_slot_p1 = static_cast<uint8_t>(slot + 1);
-  }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
 
@@ -2427,11 +2478,12 @@ Sys necp_client_action(const uint64_t* a) {
   size_t buf_size = static_cast<size_t>(a[5]);
 
   int slot = -1;
-  {
+  if (g_fds_any.load(std::memory_order_acquire)) {
     Hold h(g_lock);
-    if (g_necp && fd >= 0 && fd < kMaxTrackedFds && g_fds[fd].kind == SockKind::kNecp &&
-        g_fds[fd].necp_slot_p1 > 0)
-      slot = static_cast<int>(g_fds[fd].necp_slot_p1) - 1;
+    if (g_necp) {
+      if (FdMeta* m = fd_meta_get(fd); m && m->kind == SockKind::kNecp && m->necp_slot_p1 > 0)
+        slot = static_cast<int>(m->necp_slot_p1) - 1;
+    }
   }
   if (slot < 0 || slot >= kMaxNecpFds) return Sys::fail(d::EBADF_);
 
@@ -2657,8 +2709,10 @@ Sys necp_session_open(const uint64_t* a) {
   if (fd < 0) return Sys::fail(d::err(errno));
   if (fd < kMaxTrackedFds) {
     Hold h(g_lock);
-    g_fds[fd] = {};
-    g_fds[fd].kind = SockKind::kNecpSession;
+    if (FdMeta* m = fd_meta_ensure(fd)) {
+      *m = {};
+      m->kind = SockKind::kNecpSession;
+    }
   }
   return Sys::ok(static_cast<uint64_t>(fd));
 }
@@ -2681,9 +2735,11 @@ Sys necp_session_action(const uint64_t* a) {
 // ---- Lifecycle hooks -------------------------------------------------------------------
 
 void on_close(int fd) {
-  if (fd < 0 || fd >= kMaxTrackedFds) return;
+  if (fd < 0 || fd >= kMaxTrackedFds || !g_fds_any.load(std::memory_order_acquire)) return;
   Hold h(g_lock);
-  FdMeta& m = g_fds[fd];
+  FdMeta* mp = fd_meta_get(fd);
+  if (!mp) return;
+  FdMeta& m = *mp;
   if (g_necp && m.kind == SockKind::kNecp && m.necp_slot_p1 > 0 && m.necp_slot_p1 <= kMaxNecpFds) {
     NecpFd& nf = g_necp[m.necp_slot_p1 - 1];
     if (nf.used && --nf.refs <= 0) {
@@ -2698,13 +2754,21 @@ void on_close(int fd) {
 void on_dup(int oldfd, int newfd) {
   if (newfd < 0 || newfd >= kMaxTrackedFds) return;
   if (oldfd == newfd) return;
+  if (!g_fds_any.load(std::memory_order_acquire)) return;
   on_close(newfd);
   if (oldfd < 0 || oldfd >= kMaxTrackedFds) return;
   Hold h(g_lock);
-  g_fds[newfd] = g_fds[oldfd];
-  if (g_necp && g_fds[newfd].kind == SockKind::kNecp && g_fds[newfd].necp_slot_p1 > 0 &&
-      g_fds[newfd].necp_slot_p1 <= kMaxNecpFds) {
-    g_necp[g_fds[newfd].necp_slot_p1 - 1].refs++;
+  FdMeta* src = fd_meta_get(oldfd);
+  if (!src) return;
+  if (src->kind == SockKind::kNone && !src->nosigpipe && !src->ip_recvif && !src->ip_pktinfo &&
+      !src->ipv6_recv_pktinfo && !src->dns_redirected && !src->bound_if)
+    return;
+  FdMeta* dst = fd_meta_ensure(newfd);
+  if (!dst) return;
+  *dst = *src;
+  if (g_necp && dst->kind == SockKind::kNecp && dst->necp_slot_p1 > 0 &&
+      dst->necp_slot_p1 <= kMaxNecpFds) {
+    g_necp[dst->necp_slot_p1 - 1].refs++;
   }
 }
 

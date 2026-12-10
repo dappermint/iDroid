@@ -151,9 +151,10 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        HostSocket.setTcpFallback(new java.io.File(Kernel.home(app), "tcp-hostlink").exists());
         net = new NetLink(this);
         net.start();
-        new Thread(() -> {  // (it looks for a running system over the network first)
+        new Thread(() -> {  // (it looks for a running system over the host link first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
             homeReady.start();  // after the boot: a new one has removed what the last said

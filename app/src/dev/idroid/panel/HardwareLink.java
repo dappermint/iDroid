@@ -17,8 +17,6 @@ import android.os.HandlerThread;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -31,6 +29,7 @@ import java.util.concurrent.ArrayBlockingQueue;
  */
 final class HardwareLink implements SensorEventListener {
     static final int PORT = PanelLink.PORT + 4;
+    static final String SOCKET_SUFFIX = "hw";
     private static final int BATTERY_MAGIC = 0x54424449;  // 'IDBT'
     private static final int SENSOR_MAGIC = 0x4E534449;   // 'IDSN'
     private static final int SENSOR_ACCEL = 1;
@@ -43,7 +42,7 @@ final class HardwareLink implements SensorEventListener {
     private final Context context;
     private final ArrayBlockingQueue<byte[]> outgoing = new ArrayBlockingQueue<>(128);
     private volatile boolean running;
-    private volatile Socket socket;
+    private volatile HostSocket socket;
     private volatile byte[] lastBatteryPacket;
 
     private Thread writerThread;
@@ -80,10 +79,8 @@ final class HardwareLink implements SensorEventListener {
         running = false;
         unregisterSensors();
         unregisterBattery();
-        Socket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
+        HostSocket s = socket;
+        if (s != null) s.close();
         if (writerThread != null) {
             writerThread.interrupt();
             writerThread = null;
@@ -248,9 +245,7 @@ final class HardwareLink implements SensorEventListener {
 
     private void writeLoop() {
         while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
+            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
                 outgoing.clear();
                 socket = s;
                 OutputStream out = s.getOutputStream();

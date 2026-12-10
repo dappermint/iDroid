@@ -24,6 +24,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "memobj.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -315,6 +316,7 @@ void on_exit(int status) {
   shm::wake_all(&g->events);
   ipc::task_destroy(self().task);
   self().task_gone = true;
+  memobj::on_process_exit();
 }
 
 // A process that is killed (SIGKILL from another guest, from Android, a crash inside the
@@ -544,6 +546,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    memobj::discard_local_after_fork();
   }
   // File actions.
   bool keep[1025] = {};
@@ -618,14 +621,17 @@ trap::Sys fork() {
     self().forks++;
     shm::wake_all(&g->events);
   }
+  memobj::on_fork_prepare();
   pid_t host = ::fork();
   if (host < 0) {
     int e = errno;
+    memobj::on_fork_parent(false);
     shm::Hold h(g->lock);
     g->procs[pslot].used = false;
     return trap::Sys::fail(d::err(e));
   }
   if (host > 0) {
+    memobj::on_fork_parent(true);
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = host;
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
@@ -637,6 +643,7 @@ trap::Sys fork() {
     g->procs[pslot].host_pid = getpid();
   }
   ipc::become_task(slot);
+  memobj::on_fork_child();
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();

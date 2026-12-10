@@ -24,8 +24,6 @@ import android.util.Size;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Collections;
@@ -39,6 +37,7 @@ import java.util.Collections;
  */
 final class CameraLink {
     static final int PORT = PanelLink.PORT + 5;
+    static final String SOCKET_SUFFIX = "camera";
     private static final String TAG = "iDroidCamera";
     private static final int CTRL_MAGIC = 0x43434449;   // 'IDCC'
     private static final int FRAME_MAGIC = 0x4D434449;  // 'IDCM'
@@ -53,7 +52,7 @@ final class CameraLink {
 
     private final Context context;
     private volatile boolean running;
-    private volatile Socket socket;
+    private volatile HostSocket socket;
 
     private Thread ctrlThread;
     private Thread txThread;
@@ -98,10 +97,8 @@ final class CameraLink {
     synchronized void stop() {
         if (!running) return;
         running = false;
-        Socket s = socket;
-        if (s != null) {
-            try { s.close(); } catch (IOException ignored) { }
-        }
+        HostSocket s = socket;
+        if (s != null) s.close();
         synchronized (frameLock) {
             pendingLen = 0;
             frameLock.notifyAll();
@@ -131,10 +128,8 @@ final class CameraLink {
     private void controlLoop() {
         byte[] cmd = new byte[16];
         while (running) {
-            try (Socket s = new Socket()) {
-                s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
-                s.setTcpNoDelay(true);
-                s.setSendBufferSize(2 * 1024 * 1024);
+            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
+                try { s.setSendBufferSize(2 * 1024 * 1024); } catch (IOException ignored) { }
                 socket = s;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 while (running) {
@@ -205,14 +200,14 @@ final class CameraLink {
                 sendBuf = buf;
                 pendingLen = 0;
             }
-            Socket s = socket;
+            HostSocket s = socket;
             if (s == null || buf == null || len <= 0) continue;
             try {
                 OutputStream out = s.getOutputStream();
                 out.write(buf, 0, len);
                 out.flush();
             } catch (IOException e) {
-                try { s.close(); } catch (IOException ignored) { }
+                s.close();
             }
         }
     }

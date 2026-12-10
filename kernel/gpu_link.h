@@ -10,6 +10,7 @@
 // (kOpen), the others join it (kAttach). The client lives until one of its connections ends,
 // which is the process's close of it, or its death.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idroid::gpulink {
@@ -17,6 +18,9 @@ namespace idroid::gpulink {
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
+inline constexpr uint32_t kDoorbellRingSize = 256;
+inline constexpr uint32_t kDoorbellRingMask = kDoorbellRingSize - 1;
+inline constexpr uint32_t kClientShmSize = 4096;
 
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
@@ -79,7 +83,44 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+
+  // Per-client shared-memory fast-path page (4 KiB memfd returned via SCM_RIGHTS): holds the
+  // host-updated completion wake counter/futex and a lock-free guest->host doorbell ring so
+  // WaitCompletions and Doorbell avoid Unix socket round-trips. Backwards-compatible: an older
+  // host answers kIOReturnUnsupported and ikernel falls back to kMethod over the socket.
+  kClientShm = 15,
 };
+
+// One 4 KiB page shared between ikernel and gpu-host per client, cache-line separated so
+// completion wakes (host->guest) and doorbells (guest->host) never false-share.
+// Futexes on wake_seq and bell_seq are process-shared (FUTEX_WAIT / FUTEX_WAKE).
+struct ClientShm {
+  // Cache line 0: host -> guest completion wake state.
+  std::atomic<uint64_t> wakes;
+  std::atomic<uint32_t> wake_seq;
+  std::atomic<uint32_t> closed;
+  uint8_t pad0[48];
+
+  // Cache line 1: guest -> host doorbell producer state.
+  std::atomic<uint32_t> bell_prod;
+  std::atomic<uint32_t> bell_seq;
+  uint8_t pad1[56];
+
+  // Cache line 2: host doorbell consumer state.
+  std::atomic<uint32_t> bell_cons;
+  std::atomic<uint32_t> bell_sleeping;
+  uint8_t pad2[56];
+
+  // Lock-free doorbell ring payload (ring ids, never RGFX_CONTROL_RING_ID).
+  uint32_t bell_ring[kDoorbellRingSize];
+
+  uint8_t pad3[kClientShmSize - 192 - kDoorbellRingSize * sizeof(uint32_t)];
+};
+static_assert(sizeof(ClientShm) == kClientShmSize, "ClientShm must fill one 4 KiB page");
+static_assert(sizeof(std::atomic<uint32_t>) == 4 && alignof(std::atomic<uint32_t>) == 4,
+              "futex words must be 4-byte aligned");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "wakes must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "futex/ring atomics must be lock-free");
 
 struct Request {
   uint32_t magic;
