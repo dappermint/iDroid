@@ -21,6 +21,7 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_net.h"
 #include "hostlink.h"
 #include "iokit.h"
 #include "darwin.h"
@@ -154,6 +155,9 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
   if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kAudioInDevice)) return host(hostlink::audio_in_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, hostlink::kCameraDevice))
+    return host(hostlink::camera_open(lflags & O_CLOEXEC, (lflags & O_NONBLOCK) != 0));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);
@@ -257,8 +261,16 @@ Sys do_fcntl(const uint64_t* a) {
   int cmd = static_cast<int>(a[1]);
   uint64_t arg = a[2];
   switch (cmd) {
-    case 0: return host(fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return host(fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: {
+      int nfd = fcntl(fd, F_DUPFD, static_cast<int>(arg));
+      if (nfd >= 0) net::on_dup(fd, nfd);
+      return host(nfd);
+    }
+    case 67: {
+      int nfd = fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg));
+      if (nfd >= 0) net::on_dup(fd, nfd);
+      return host(nfd);
+    }
     case 1: return host(fcntl(fd, F_GETFD));
     case 2: return host(fcntl(fd, F_SETFD, static_cast<int>(arg)));
     case 3: {
@@ -763,6 +775,7 @@ std::atomic<int> g_ulock_waiters_lock{0};
 
 void reset_sync_after_fork() {
   memobj::reset_lock_after_fork();
+  net::reset_after_fork();
   for (auto& w : g_ulock_waiters) w = {0, 0};
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
@@ -942,6 +955,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_guarded_close_np:
     case B_close: case B_close_nocancel:
       if (static_cast<int>(a[0]) == kLogFd) return Sys::fail(d::EBADF_);
+      net::on_close(static_cast<int>(a[0]));
       return host(close(static_cast<int>(a[0])));
     case B_lseek: return host(lseek(static_cast<int>(a[0]), static_cast<off_t>(a[1]), static_cast<int>(a[2])));
     // Guarded descriptors (path, guard*, guardflags, flags, mode): the guard only makes
@@ -954,10 +968,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_open_dprotected_np: return do_open(d::AT_FDCWD_, a[0], static_cast<int>(a[1]), static_cast<int>(a[4]));
     case B_openat_dprotected_np: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[5]));
     case B_openat: case B_openat_nocancel: return do_open(static_cast<int64_t>(a[0]), a[1], static_cast<int>(a[2]), static_cast<int>(a[3]));
-    case B_dup: return host(dup(static_cast<int>(a[0])));
-    case B_dup2:
+    case B_dup: {
+      int nfd = dup(static_cast<int>(a[0]));
+      if (nfd >= 0) net::on_dup(static_cast<int>(a[0]), nfd);
+      return host(nfd);
+    }
+    case B_dup2: {
       if (static_cast<int>(a[1]) == kLogFd) return Sys::fail(d::EBADF_);
-      return host(dup2(static_cast<int>(a[0]), static_cast<int>(a[1])));
+      int nfd = dup2(static_cast<int>(a[0]), static_cast<int>(a[1]));
+      if (nfd >= 0) net::on_dup(static_cast<int>(a[0]), nfd);
+      return host(nfd);
+    }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;
@@ -1089,6 +1110,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();
       }
+      if (Sys nr; net::ioctl_call(static_cast<int>(a[0]), static_cast<uint32_t>(a[1]), a[2], &nr))
+        return nr;
       if (struct stat img; (static_cast<uint32_t>(a[1]) & 0xff00) == ('d' << 8) &&
                            fd_is_disk(static_cast<int>(a[0]), &img)) {
         // <sys/disk.h>: the disk has 4096-byte blocks.
@@ -1490,6 +1513,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if ((req & 0x40000000u) && a[2] && len) memset(gp<uint8_t>(a[2]), 0, len);
       return Sys::ok();
     }
+    case B_bind: return net::bind(a);
+    case B_listen: return net::listen(a);
+    case B_accept: case B_accept_nocancel: return net::accept(a);
+    case B_connectx: return net::connectx(a);
+    case B_disconnectx: return net::disconnectx(a);
+    case B_sendmsg: case B_sendmsg_nocancel: return net::sendmsg(a);
+    case B_recvmsg: case B_recvmsg_nocancel: return net::recvmsg(a);
+    case B_getsockname: return net::getsockname(a);
+    case B_getpeername: return net::getpeername(a);
+    case B_shutdown: return net::shutdown(a);
+    case B_socketpair: return net::socketpair(a);
+    case B_socket_delegate: return net::socket(a);
+    case B_necp_open: return net::necp_open(a);
+    case B_necp_client_action: return net::necp_client_action(a);
+    case B_necp_match_policy: return net::necp_match_policy(a);
+    case B_necp_session_open: return net::necp_session_open(a);
+    case B_necp_session_action: return net::necp_session_action(a);
     case B_proc_info: return proc_info(c, a);
     case B_proc_info_extended_id: return proc_info_extended_id(c, a);
     default: {

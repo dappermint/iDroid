@@ -8,7 +8,9 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
@@ -19,6 +21,7 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 /**
  * The phone's front: the panel showing what iOS presents, as large as this screen takes it
@@ -133,6 +136,29 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    @Override
+    protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        updateGestureExclusion(right - left, bottom - top);
+    }
+
+    /**
+     * Excludes left and right edge bands (within Android's 200dp per-edge cap) centred on the
+     * lower-middle interaction zone so system back gestures do not steal iOS edge swipes.
+     */
+    private void updateGestureExclusion(int width, int height) {
+        if (Build.VERSION.SDK_INT < 29 || width <= 0 || height <= 0) return;
+        float density = getResources().getDisplayMetrics().density;
+        int bandHeight = Math.min(height, Math.round(200f * density));
+        int edgeWidth = Math.max(1, Math.min(width / 4, Math.round(48f * density)));
+        int centerY = Math.round(height * 0.62f);
+        int bandTop = Math.max(0, Math.min(height - bandHeight, centerY - bandHeight / 2));
+        int bandBottom = bandTop + bandHeight;
+        setSystemGestureExclusionRects(Arrays.asList(
+                new Rect(0, bandTop, edgeWidth, bandBottom),
+                new Rect(width - edgeWidth, bandTop, width, bandBottom)));
+    }
+
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
         float aspect = DEFAULT_ASPECT;
@@ -145,6 +171,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             screen.set(left, top, left + w, top + h);
         }
         placeLayer();
+        post(() -> updateGestureExclusion(width, height));
     }
 
     /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */

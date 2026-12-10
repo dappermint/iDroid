@@ -2,33 +2,57 @@
 
 package dev.idroid.panel;
 
+import android.Manifest;
+import android.content.Context;
+import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioRecord;
 import android.media.AudioTrack;
+import android.media.MediaRecorder;
 
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
- * The client end of ikernel's audio link (kernel/hostlink.h): what the phone's speaker
- * plays, played on this device. The link is up once the phone's audio server is, and sends
- * samples only while something plays there. Reconnects for as long as it runs.
+ * The client end of ikernel's audio links (kernel/hostlink.h):
+ * - Speaker (PORT = PanelLink.PORT + 1): plays what iOS mixes for its built-in speaker.
+ * - Microphone (MIC_PORT = PanelLink.PORT + 3): streams Android AudioRecord PCM only while
+ *   the guest holds /dev/idroid-audio-in open and RECORD_AUDIO permission is granted.
  */
 final class AudioLink {
     static final int PORT = PanelLink.PORT + 1;
-    private static final int FORMAT = 0x55414449;  // 'IDAU'
+    static final int MIC_PORT = PanelLink.PORT + 3;
+    private static final int FORMAT = 0x55414449;      // 'IDAU'
+    private static final int MIC_FORMAT = 0x494D4449;  // 'IDMI'
 
+    private final Context context;
     private volatile boolean running = true;
     private volatile Socket socket;
+    private volatile Socket micSocket;
     private Thread thread;
+    private Thread micThread;
+
+    AudioLink() {
+        this(null);
+    }
+
+    AudioLink(Context context) {
+        this.context = context != null ? context.getApplicationContext() : null;
+    }
 
     void start() {
         thread = new Thread(this::run, "audio-link");
         thread.start();
+        if (context != null) {
+            micThread = new Thread(this::runMic, "audio-in-link");
+            micThread.start();
+        }
     }
 
     void stop() {
@@ -37,7 +61,12 @@ final class AudioLink {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        thread.interrupt();
+        Socket ms = micSocket;
+        if (ms != null) {
+            try { ms.close(); } catch (IOException ignored) { }
+        }
+        if (thread != null) thread.interrupt();
+        if (micThread != null) micThread.interrupt();
     }
 
     private void run() {
@@ -110,6 +139,70 @@ final class AudioLink {
             } finally {
                 socket = null;
                 if (track != null) track.release();
+            }
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    private void runMic() {
+        byte[] header = new byte[16];
+        while (running) {
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                continue;
+            }
+            AudioRecord record = null;
+            try (Socket s = new Socket()) {
+                s.connect(new InetSocketAddress("127.0.0.1", MIC_PORT), 1000);
+                s.setTcpNoDelay(true);
+                micSocket = s;
+                DataInputStream in = new DataInputStream(s.getInputStream());
+                in.readFully(header);
+                ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                int magic = h.getInt(), rate = h.getInt(), channels = h.getInt(), bits = h.getInt();
+                if (magic != MIC_FORMAT || bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 96000)
+                    throw new IOException("unexpected mic format");
+                int mask = channels == 1 ? AudioFormat.CHANNEL_IN_MONO : AudioFormat.CHANNEL_IN_STEREO;
+                int chunkBytes = (rate / 100) * channels * 2;  // 10 ms chunks
+                int minBuf = AudioRecord.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT);
+                if (minBuf <= 0) throw new IOException("AudioRecord unsupported: " + minBuf);
+                record = new AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        rate,
+                        mask,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        Math.max(minBuf, chunkBytes * 8));
+                if (record.getState() != AudioRecord.STATE_INITIALIZED)
+                    throw new IOException("AudioRecord init failed");
+                record.startRecording();
+                OutputStream out = s.getOutputStream();
+                byte[] pcm = new byte[chunkBytes];
+                while (running) {
+                    int n = record.read(pcm, 0, pcm.length);
+                    if (n > 0) {
+                        out.write(pcm, 0, n);
+                    } else if (n < 0) {
+                        throw new IOException("AudioRecord read: " + n);
+                    }
+                }
+            } catch (IOException | SecurityException | IllegalStateException e) {
+                // Guest is not recording (/dev/idroid-audio-in closed), permission revoked, or mic busy.
+            } finally {
+                micSocket = null;
+                if (record != null) {
+                    try {
+                        if (record.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) record.stop();
+                    } catch (IllegalStateException ignored) { }
+                    record.release();
+                }
             }
             try {
                 Thread.sleep(500);

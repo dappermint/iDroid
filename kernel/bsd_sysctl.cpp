@@ -8,6 +8,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "bsd_net.h"
 #include "darwin.h"
 #include "log.h"
 #include "trap.h"
@@ -157,6 +158,27 @@ const Entry kEntries[] = {
     {"machdep.wake_conttime", {0}, [] { return i64(0); }},
     {"security.mac.amfi.developer_mode_status", {0}, [] { return i32(1); }},
     {"security.mac.sandbox.sentinel", {0}, [] { return str(".sb-00000000"); }},
+    {"kern.ipc.maxsockbuf", {0}, [] { return i32(8388608); }},
+    {"kern.ipc.somaxconn", {0}, [] { return i32(128); }},
+    {"net.link.generic.system.ifcount", {0}, [] { return i32(2); }},
+    {"net.necp.drop_all_level", {0}, [] { return i32(0); }},
+    {"net.necp.drop_dest_level", {0}, [] { return i32(0); }},
+    {"net.necp.pass_loopback", {0}, [] { return i32(1); }},
+    {"net.necp.pass_keepalives", {0}, [] { return i32(1); }},
+    {"net.inet.ip.forwarding", {0}, [] { return i32(0); }},
+    {"net.inet.tcp.tso", {0}, [] { return i32(0); }},
+    {"net.inet.tcp.fastopen", {0}, [] { return i32(0); }},
+    {"net.inet.tcp.sendspace", {0}, [] { return i32(131072); }},
+    {"net.inet.tcp.recvspace", {0}, [] { return i32(131072); }},
+    {"net.inet.tcp.mssdflt", {0}, [] { return i32(1460); }},
+    {"net.inet.udp.maxdgram", {0}, [] { return i32(9216); }},
+    {"net.inet.udp.recvspace", {0}, [] { return i32(786896); }},
+    {"net.inet6.ip6.v6only", {0}, [] { return i32(0); }},
+    {"net.inet6.send.opmode", {0}, [] { return i32(0); }},
+    {"net.local.stream.sendspace", {0}, [] { return i32(65536); }},
+    {"net.local.stream.recvspace", {0}, [] { return i32(65536); }},
+    {"net.local.dgram.maxdgram", {0}, [] { return i32(16384); }},
+    {"net.local.dgram.recvspace", {0}, [] { return i32(65536); }},
 };
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
@@ -291,6 +313,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     if (!dv.set) return Sys::fail(d::ENOENT_);
     return dyn_read(dv, a[2], a[3]);
   }
+  if (Sys nr; net::sysctl_net(name, n, a[2], a[3], a[4], a[5], &nr)) return nr;
   const Entry* e = by_oid(name, n);
   if (!e) {
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet

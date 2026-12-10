@@ -20,6 +20,9 @@ import android.window.OnBackInvokedDispatcher;
 public final class MainActivity extends Activity {
     private PanelLink link;
     private AudioLink sound;
+    private NetLink net;
+    private HardwareLink hardware;
+    private CameraLink camera;
     private PanelView panel;
     private HomeReady homeReady;
 
@@ -44,6 +47,12 @@ public final class MainActivity extends Activity {
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
+        java.util.List<String> want = new java.util.ArrayList<>();
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            want.add(android.Manifest.permission.RECORD_AUDIO);
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            want.add(android.Manifest.permission.CAMERA);
+        if (!want.isEmpty()) requestPermissions(want.toArray(new String[0]), 101);
         if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
         else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
@@ -142,6 +151,8 @@ public final class MainActivity extends Activity {
     protected void onStart() {
         super.onStart();
         final android.content.Context app = getApplicationContext();
+        net = new NetLink(this);
+        net.start();
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
@@ -152,13 +163,20 @@ public final class MainActivity extends Activity {
                 panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
         }, "boot").start();
         link.start();
-        sound = new AudioLink();
+        sound = new AudioLink(this);
         sound.start();
+        hardware = new HardwareLink(this);
+        hardware.start();
+        camera = new CameraLink(this);
+        camera.start();
     }
 
     @Override
     protected void onStop() {
+        if (camera != null) camera.stop();
+        if (hardware != null) hardware.stop();
         sound.stop();
+        if (net != null) net.stop();
         link.stop();
         homeReady.stop();
         link = new PanelLink(panel);

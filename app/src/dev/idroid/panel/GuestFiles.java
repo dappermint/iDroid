@@ -32,6 +32,7 @@ final class GuestFiles {
 
     static void install(Context c, File root) {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"));
+        copy(c, "assets/camera/iDroidCamera.appex/", new File(root, "Library/SystemExtensions/iDroidCamera.appex"));
         if (copy(c, "assets/installer/", new File(root, "usr/libexec")) > 0) installerJob(c, root);
         shallowFramebuffer(root);
     }

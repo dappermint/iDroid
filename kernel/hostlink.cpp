@@ -9,7 +9,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -22,6 +24,8 @@
 #include <vector>
 
 #include "log.h"
+#include "path.h"
+#include "shm.h"
 
 namespace idroid::hostlink {
 int g_port = kDefaultPort;
@@ -376,6 +380,474 @@ void* audio_main(void* arg) {
   return nullptr;
 }
 
+// ---- the microphone (/dev/idroid-audio-in, g_port + 3) ----
+
+constexpr uint32_t kMicMagic = 0x494d4449;  // 'IDMI'
+constexpr uint32_t kMicSampleRate = 48000;
+constexpr uint32_t kMicChannels = 1;
+constexpr uint32_t kMicBits = 16;
+constexpr size_t kMicFrameBytes = kMicChannels * (kMicBits / 8);
+// Keep at most 100 ms buffered toward the guest so voice latency stays tight.
+constexpr size_t kMicMaxLagBytes = kMicSampleRate * kMicFrameBytes / 10;
+
+void* audio_in_main(void* arg) {
+  const int out = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  int ls = -1;
+  if (g_port > 0) {
+    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<uint16_t>(g_port + 3));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
+      logf("ikernel: mic link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 3, errno);
+      if (ls >= 0) close(ls);
+      ls = -1;
+    } else {
+      logf("ikernel: mic link on 127.0.0.1:%d", g_port + 3);
+    }
+  }
+  const uint32_t hdr[4] = {kMicMagic, kMicSampleRate, kMicChannels, kMicBits};
+  int client = -1;
+  size_t hdr_sent = 0;
+  std::vector<uint8_t> to_guest;
+  uint8_t buf[8192];
+  auto drop_client = [&] {
+    if (client >= 0) close(client);
+    client = -1;
+    hdr_sent = 0;
+  };
+  bool guest_open = true;
+  while (guest_open) {
+    while (client >= 0 && hdr_sent < sizeof hdr) {
+      ssize_t w = send(client, reinterpret_cast<const uint8_t*>(hdr) + hdr_sent, sizeof hdr - hdr_sent,
+                       MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) {
+        hdr_sent += static_cast<size_t>(w);
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) drop_client();
+        break;
+      }
+    }
+    while (!to_guest.empty()) {
+      ssize_t w = send(out, to_guest.data(), to_guest.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) {
+        to_guest.erase(to_guest.begin(), to_guest.begin() + w);
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) guest_open = false;
+        break;
+      }
+    }
+    if (!guest_open) break;
+    short client_events = 0;
+    if (client >= 0) client_events = static_cast<short>(POLLIN | (hdr_sent < sizeof hdr ? POLLOUT : 0));
+    pollfd fds[3] = {
+        {out, static_cast<short>(POLLIN | (to_guest.empty() ? 0 : POLLOUT)), 0},
+        {ls, POLLIN, 0},
+        {client, client_events, 0},
+    };
+    if (poll(fds, 3, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & (POLLHUP | POLLERR)) break;
+    if (fds[0].revents & POLLIN) {
+      uint8_t tmp[64];
+      ssize_t r = recv(out, tmp, sizeof tmp, MSG_DONTWAIT);
+      if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+    }
+    if (fds[1].revents & POLLIN) {
+      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd >= 0) {
+        drop_client();
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        client = fd;
+        hdr_sent = 0;
+      }
+    }
+    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      ssize_t r = recv(client, buf, sizeof buf, MSG_DONTWAIT);
+      if (r > 0) {
+        to_guest.insert(to_guest.end(), buf, buf + r);
+        if (to_guest.size() > kMicMaxLagBytes) {
+          size_t drop = to_guest.size() - kMicMaxLagBytes;
+          drop -= drop % kMicFrameBytes;
+          if (drop > 0) to_guest.erase(to_guest.begin(), to_guest.begin() + static_cast<ptrdiff_t>(drop));
+        }
+      } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        drop_client();
+      }
+    }
+  }
+  drop_client();
+  if (ls >= 0) close(ls);
+  close(out);
+  return nullptr;
+}
+
+// ---- hardware bridge: battery & motion sensors (g_port + 4) ----
+
+constexpr uint32_t kBatteryMagic = 0x54424449;  // 'IDBT'
+constexpr uint32_t kSensorMagic = 0x4e534449;   // 'IDSN'
+constexpr uint32_t kSensorRingSize = 64;
+constexpr uint32_t kSensorRingMask = kSensorRingSize - 1;
+
+struct SensorRingSlot {
+  std::atomic<uint32_t> seq;
+  SensorSample sample;
+};
+
+struct SharedHardware {
+  // Seqlock for battery state: odd while updating, even when consistent; futex-woken on update.
+  std::atomic<uint32_t> battery_seq;
+  uint32_t battery_valid;
+  uint32_t level;
+  uint32_t flags;
+  uint32_t voltage_mv;
+  int32_t temperature_cC;
+  uint64_t update_time;
+
+  // Lock-free single-producer / multi-consumer sensor ring; futex-woken on push.
+  std::atomic<uint32_t> sensor_write_idx;
+  SensorRingSlot ring[kSensorRingSize];
+};
+
+std::atomic<SharedHardware*> g_hw_shm{nullptr};
+pthread_mutex_t g_hw_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+
+SharedHardware* hw_shm() {
+  if (SharedHardware* p = g_hw_shm.load(std::memory_order_acquire)) return p;
+  pthread_mutex_lock(&g_hw_shm_lock);
+  SharedHardware* p = g_hw_shm.load(std::memory_order_relaxed);
+  if (!p) {
+    const char* dir = path::shm_dir();
+    if (dir && dir[0]) {
+      mkdir(dir, 0777);
+      char f[path::kMax + 64];
+      snprintf(f, sizeof f, "%s/idroid-hw", dir);
+      int fd = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+      if (fd >= 0) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && st.st_size < static_cast<off_t>(sizeof(SharedHardware)))
+          (void)ftruncate(fd, static_cast<off_t>(sizeof(SharedHardware)));
+        void* m = mmap(nullptr, sizeof(SharedHardware), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m != MAP_FAILED) {
+          p = static_cast<SharedHardware*>(m);
+          g_hw_shm.store(p, std::memory_order_release);
+        }
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_hw_shm_lock);
+  return p;
+}
+
+void hw_publish_battery(uint32_t level, uint32_t flags, uint32_t voltage_mv, int32_t temp_cC) {
+  SharedHardware* hw = hw_shm();
+  if (!hw) return;
+  if (level > 100) level = 100;
+  uint32_t s = hw->battery_seq.load(std::memory_order_relaxed);
+  if (s & 1) ++s;  // recover if a previous writer died mid-update
+  hw->battery_seq.store(s + 1, std::memory_order_release);
+  hw->battery_valid = 1;
+  hw->level = level;
+  hw->flags = flags;
+  hw->voltage_mv = voltage_mv ? voltage_mv : 3900;
+  hw->temperature_cC = temp_cC;
+  hw->update_time = static_cast<uint64_t>(time(nullptr));
+  hw->battery_seq.store(s + 2, std::memory_order_release);
+  shm::futex_wake_all(&hw->battery_seq);
+}
+
+void hw_publish_sensor(const SensorSample& sample) {
+  SharedHardware* hw = hw_shm();
+  if (!hw) return;
+  uint32_t idx = hw->sensor_write_idx.load(std::memory_order_relaxed);
+  SensorRingSlot& slot = hw->ring[idx & kSensorRingMask];
+  slot.seq.store(0, std::memory_order_relaxed);
+  slot.sample = sample;
+  slot.seq.store(idx + 1, std::memory_order_release);
+  hw->sensor_write_idx.store(idx + 1, std::memory_order_release);
+  shm::futex_wake_all(&hw->sensor_write_idx);
+}
+
+void* hw_client_main(void* arg) {
+  const int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  uint8_t pkt[20];
+  size_t have = 0;
+  uint64_t at = 0;
+  while (true) {
+    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    have += static_cast<size_t>(r);
+    if (have < sizeof pkt) continue;
+    have = 0;
+    uint32_t magic, w[4];
+    memcpy(&magic, pkt, 4);
+    memcpy(w, pkt + 4, 16);
+    if (magic == kTimeMagic) {
+      memcpy(&at, &w[0], 8);
+    } else if (magic == kBatteryMagic) {
+      int32_t temp_cC;
+      memcpy(&temp_cC, &w[3], 4);
+      hw_publish_battery(w[0], w[1], w[2], temp_cC);
+    } else if (magic == kSensorMagic) {
+      SensorSample s{};
+      s.time_ns = at;
+      at = 0;
+      if (w[0] == SensorSample::kAccel || w[0] == SensorSample::kGyro) {
+        s.kind = static_cast<SensorSample::Kind>(w[0]);
+        memcpy(&s.x, &w[1], 4);
+        memcpy(&s.y, &w[2], 4);
+        memcpy(&s.z, &w[3], 4);
+        hw_publish_sensor(s);
+      } else if (w[0] == SensorSample::kOrientation) {
+        s.kind = SensorSample::kOrientation;
+        s.value = w[1];
+        hw_publish_sensor(s);
+      }
+    } else {
+      break;
+    }
+  }
+  close(fd);
+  return nullptr;
+}
+
+void* hw_listen_main(void*) {
+  int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  int one = 1;
+  setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons(static_cast<uint16_t>(g_port + 4));
+  sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 4) != 0) {
+    logf("ikernel: hw link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 4, errno);
+    if (ls >= 0) close(ls);
+    return nullptr;
+  }
+  logf("ikernel: hw link on 127.0.0.1:%d", g_port + 4);
+  while (true) {
+    int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+    if (fd < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    pthread_t thread;
+    if (create_host_thread(&thread, nullptr, hw_client_main, reinterpret_cast<void*>(static_cast<intptr_t>(fd))) != 0) {
+      close(fd);
+      continue;
+    }
+    pthread_detach(thread);
+  }
+  close(ls);
+  return nullptr;
+}
+
+// ---- the camera (/dev/idroid-camera, g_port + 5) ----
+
+constexpr uint32_t kCamCtrlMagic = 0x43434449;   // 'IDCC'
+constexpr uint32_t kCamFrameMagic = 0x4d434449;  // 'IDCM'
+constexpr uint32_t kCamMaxPayload = 8u << 20;    // 8 MiB ceiling per NV12 frame
+
+void* camera_main(void* arg) {
+  const int guest = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  int big = 2 << 20;
+  setsockopt(guest, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+  int ls = -1;
+  if (g_port > 0) {
+    ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(static_cast<uint16_t>(g_port + 5));
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
+      logf("ikernel: camera link: cannot listen on 127.0.0.1:%d: errno %d", g_port + 5, errno);
+      if (ls >= 0) close(ls);
+      ls = -1;
+    } else {
+      logf("ikernel: camera link on 127.0.0.1:%d", g_port + 5);
+    }
+  }
+
+  int client = -1;
+  std::vector<uint8_t> to_client;
+  uint8_t last_cmd[16] = {};
+  bool has_active_cmd = false;
+  uint8_t cmd_in[16];
+  size_t cmd_have = 0;
+
+  // Incoming framed packet assembly from Android CameraLink: 32-byte header + payload.
+  uint8_t hdr_in[32];
+  size_t hdr_have = 0;
+  std::vector<uint8_t> rx_frame;
+  size_t rx_need = 0;
+  size_t rx_have = 0;
+
+  // Double-buffered latest frame toward guest: newer completed frames replace pending_frame.
+  std::vector<uint8_t> pending_frame;
+  std::vector<uint8_t> sending_frame;
+  size_t sending_off = 0;
+
+  auto drop_client = [&] {
+    if (client >= 0) close(client);
+    client = -1;
+    to_client.clear();
+    hdr_have = 0;
+    rx_frame.clear();
+    rx_need = rx_have = 0;
+  };
+
+  bool guest_open = true;
+  while (guest_open) {
+    if (sending_frame.empty() && !pending_frame.empty()) {
+      sending_frame = std::move(pending_frame);
+      pending_frame.clear();
+      sending_off = 0;
+    }
+    while (client >= 0 && !to_client.empty()) {
+      ssize_t w = send(client, to_client.data(), to_client.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) {
+        to_client.erase(to_client.begin(), to_client.begin() + w);
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) drop_client();
+        break;
+      }
+    }
+    while (!sending_frame.empty()) {
+      ssize_t w = send(guest, sending_frame.data() + sending_off, sending_frame.size() - sending_off,
+                       MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (w > 0) {
+        sending_off += static_cast<size_t>(w);
+        if (sending_off >= sending_frame.size()) {
+          sending_frame.clear();
+          sending_off = 0;
+          if (!pending_frame.empty()) {
+            sending_frame = std::move(pending_frame);
+            pending_frame.clear();
+          }
+        }
+      } else if (w < 0 && errno == EINTR) {
+        continue;
+      } else {
+        if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) guest_open = false;
+        break;
+      }
+    }
+    if (!guest_open) break;
+
+    short guest_ev = static_cast<short>(POLLIN | (sending_frame.empty() ? 0 : POLLOUT));
+    short client_ev = client >= 0 ? static_cast<short>(POLLIN | (to_client.empty() ? 0 : POLLOUT)) : 0;
+    pollfd fds[3] = {
+        {guest, guest_ev, 0},
+        {ls, POLLIN, 0},
+        {client, client_ev, 0},
+    };
+    if (poll(fds, 3, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & (POLLHUP | POLLERR)) break;
+    if (fds[0].revents & POLLIN) {
+      ssize_t r = recv(guest, cmd_in + cmd_have, sizeof cmd_in - cmd_have, MSG_DONTWAIT);
+      if (r == 0) break;
+      if (r < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+      } else {
+        cmd_have += static_cast<size_t>(r);
+        if (cmd_have == sizeof cmd_in) {
+          cmd_have = 0;
+          uint32_t magic = 0, cmd = 0;
+          memcpy(&magic, cmd_in, 4);
+          memcpy(&cmd, cmd_in + 4, 4);
+          if (magic == kCamCtrlMagic) {
+            memcpy(last_cmd, cmd_in, 16);
+            has_active_cmd = (cmd != 0);
+            if (!has_active_cmd) pending_frame.clear();
+            if (client >= 0) to_client.insert(to_client.end(), cmd_in, cmd_in + 16);
+          }
+        }
+      }
+    }
+    if (fds[1].revents & POLLIN) {
+      int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+      if (fd >= 0) {
+        drop_client();
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+        client = fd;
+        if (has_active_cmd) to_client.insert(to_client.end(), last_cmd, last_cmd + 16);
+      }
+    }
+    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      for (int iter = 0; iter < 16 && client >= 0; ++iter) {
+        if (rx_need == 0) {
+          ssize_t r = recv(client, hdr_in + hdr_have, sizeof hdr_in - hdr_have, MSG_DONTWAIT);
+          if (r == 0) { drop_client(); break; }
+          if (r < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop_client();
+            break;
+          }
+          hdr_have += static_cast<size_t>(r);
+          if (hdr_have < sizeof hdr_in) break;
+          hdr_have = 0;
+          uint32_t magic = 0, payload_size = 0;
+          memcpy(&magic, hdr_in, 4);
+          memcpy(&payload_size, hdr_in + 20, 4);
+          if (magic != kCamFrameMagic || payload_size == 0 || payload_size > kCamMaxPayload) {
+            logf("ikernel: camera link: bad frame header (magic=%#x size=%u)", magic, payload_size);
+            drop_client();
+            break;
+          }
+          rx_need = sizeof hdr_in + payload_size;
+          rx_frame.resize(rx_need);
+          memcpy(rx_frame.data(), hdr_in, sizeof hdr_in);
+          rx_have = sizeof hdr_in;
+        } else {
+          ssize_t r = recv(client, rx_frame.data() + rx_have, rx_need - rx_have, MSG_DONTWAIT);
+          if (r == 0) { drop_client(); break; }
+          if (r < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop_client();
+            break;
+          }
+          rx_have += static_cast<size_t>(r);
+          if (rx_have == rx_need) {
+            pending_frame = std::move(rx_frame);
+            rx_frame.clear();
+            rx_need = rx_have = 0;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (client >= 0) {
+    const uint32_t stop_cmd[4] = {kCamCtrlMagic, 0, 0, 0};
+    (void)send(client, stop_cmd, sizeof stop_cmd, MSG_NOSIGNAL | MSG_DONTWAIT);
+  }
+  drop_client();
+  if (ls >= 0) close(ls);
+  close(guest);
+  return nullptr;
+}
+
 }  // namespace
 
 int audio_open(bool cloexec) {
@@ -399,6 +871,117 @@ int audio_open(bool cloexec) {
   return pair[1];
 }
 
+int audio_in_open(bool cloexec) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, audio_in_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
+}
+
+int camera_open(bool cloexec, bool nonblock) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  if (nonblock) fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, camera_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
+}
+
+bool battery_state(BatteryState* out) {
+  *out = {};
+  out->level = 100;
+  out->battery_present = true;
+  out->voltage_mv = 4000;
+  out->temperature_cC = 2500;
+  SharedHardware* hw = hw_shm();
+  if (!hw) return false;
+  for (int tries = 0; tries < 64; ++tries) {
+    uint32_t s1 = hw->battery_seq.load(std::memory_order_acquire);
+    if (s1 & 1) {
+#ifdef __aarch64__
+      asm volatile("yield");
+#endif
+      continue;
+    }
+    if (!hw->battery_valid) return false;
+    BatteryState tmp{};
+    tmp.valid = true;
+    tmp.level = hw->level > 100 ? 100 : hw->level;
+    uint32_t fl = hw->flags;
+    tmp.is_charging = (fl & 1u) != 0;
+    tmp.external_connected = (fl & 2u) != 0;
+    tmp.fully_charged = (fl & 4u) != 0;
+    tmp.battery_present = (fl & 8u) != 0;
+    tmp.plugged_type = fl >> 16;
+    tmp.voltage_mv = hw->voltage_mv ? hw->voltage_mv : 3900;
+    tmp.temperature_cC = hw->temperature_cC;
+    tmp.update_time = hw->update_time;
+    tmp.seq = s1;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    uint32_t s2 = hw->battery_seq.load(std::memory_order_acquire);
+    if (s1 == s2) {
+      *out = tmp;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::atomic<uint32_t>* battery_seq_word() {
+  SharedHardware* hw = hw_shm();
+  return hw ? &hw->battery_seq : nullptr;
+}
+
+std::atomic<uint32_t>* sensor_seq_word() {
+  SharedHardware* hw = hw_shm();
+  return hw ? &hw->sensor_write_idx : nullptr;
+}
+
+uint32_t sensor_read(uint32_t* cursor, SensorSample* out, uint32_t max_count) {
+  SharedHardware* hw = hw_shm();
+  if (!hw || !cursor || !out || max_count == 0) return 0;
+  uint32_t w = hw->sensor_write_idx.load(std::memory_order_acquire);
+  uint32_t c = *cursor;
+  if (w == c) return 0;
+  if (w - c > kSensorRingSize) c = w - kSensorRingSize;
+  uint32_t n = 0;
+  while (c != w && n < max_count) {
+    const SensorRingSlot& slot = hw->ring[c & kSensorRingMask];
+    uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+    SensorSample sample = slot.sample;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    uint32_t s2 = slot.seq.load(std::memory_order_acquire);
+    ++c;
+    if (s1 == c && s2 == c) out[n++] = sample;
+  }
+  *cursor = c;
+  return n;
+}
+
 void start() {
   if (g_port <= 0 || g_started.exchange(true)) return;
   pthread_t t;
@@ -406,6 +989,8 @@ void start() {
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   create_host_thread(&t, &attr, listen_main, nullptr);
+  pthread_t hw_t;
+  create_host_thread(&hw_t, &attr, hw_listen_main, nullptr);
   pthread_attr_destroy(&attr);
 }
 

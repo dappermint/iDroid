@@ -318,6 +318,10 @@ func buildRegistry(dt *dtNode) *regNode {
 		service("AppleKeyStore", "AppleKeyStore", base, nil, id),
 		service("IOKitDiagnostics", "IOKitDiagnostics", base, nil, id),
 		service("IOUserServer", "IOUserServer", base, nil, id),
+		// configd's InterfaceNamer waits for IONetworkStack before publishing Plugin:InterfaceNamer
+		// to SCDynamicStore (otherwise falling back to a 240 s WaitQuietTimeout); without it,
+		// SCNetworkInterfaceCopyAll (called by Settings -> General -> About) blocks forever.
+		service("IONetworkStack", "IONetworkStack", base, nil, id),
 	}
 	// Storage: the NVMe-backed APFS container and its volumes, as the boot sees them.
 	media := []string{"IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"}
@@ -443,7 +447,7 @@ func buildRegistry(dt *dtNode) *regNode {
 				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)}}})
 	}
 	platform := &regNode{name: "D27AP", class: "AppleARMPE",
-		chain: []string{"AppleARMPE", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
+		chain: []string{"AppleARMPE", "IOPlatformExpertDevice", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"}, planes: 1, id: id.take(),
 		props: vDict{{"IOPlatformSerialNumber", vStr("F2LXJ0NN0D27")},
 			{"IOPlatformUUID", vStr("6B0E3C9A-1D27-4F2A-9C11-D27A00000001")},
 			{"model", vData("iPhone14,7\x00")}, {"compatible", vData("D27AP\x00iPhone14,7\x00AppleARM\x00")},

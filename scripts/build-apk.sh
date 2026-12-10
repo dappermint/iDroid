@@ -89,6 +89,13 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
 fi
+if [ -f build/guest-camera/iDroidCamera.appex/iDroidCamera ]; then
+  mkdir -p "$O/assets/camera"
+  cp -R build/guest-camera/iDroidCamera.appex "$O/assets/camera/"
+  (cd "$O" && zip -q -r base.apk assets/camera)
+else
+  echo "build-apk.sh: no build/guest-camera: iOS will have no camera extension"
+fi
 # The app installer's daemon (scripts/build-installer.sh), put into the root at every boot
 # with its launchd job (GuestFiles; the job needs libfwprep.so, below).
 if [ -f build/guest-installer/idroid-installd ]; then

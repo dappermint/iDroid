@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The phone's speaker, as the iOS audio server sees it: a CoreAudio server plug-in (the
-// public AudioServerPlugIn interface) that audiomxd's HAL loads from
+// The phone's built-in audio, as the iOS audio server sees it: a CoreAudio server plug-in
+// (the public AudioServerPlugIn interface) that audiomxd's HAL loads from
 // /Library/Audio/Plug-Ins/HAL beside the firmware's own drivers. On a phone the built-in
 // devices come from BuiltinAudioPlugin, over the kernel's IOAudio2 family; here there is no
-// such hardware, and this driver stands for it: one output device, 48 kHz stereo, 16-bit.
+// such hardware, and this driver stands for it: one duplex device, 48 kHz 16-bit (stereo
+// speaker output + mono microphone input).
 //
-// What the HAL mixes for the device is written, as it comes, to /dev/idroid-audio, which
-// ikernel has in devfs and passes on to the host (kernel/hostlink.h): first what the
-// samples are, then one write per IO cycle. The clock is the host's time; nothing paces
-// the device but that.
+// Output: what the HAL mixes is written to /dev/idroid-audio (kernel/hostlink.h: first a
+// 16-byte format record, then one write per IO cycle).
+// Input: opened lazily on /dev/idroid-audio-in only while the HAL requests ReadInput (and
+// closed when idle or on StopIO) so Android's microphone stays completely off unless an iOS
+// app is actively recording. Reads are non-blocking and zero-filled when no host client is
+// streaming, so CoreAudio IO never stalls.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <os/log.h>
@@ -21,33 +25,56 @@
 #include <string.h>
 #include <unistd.h>
 
-enum { kObjPlugIn = kAudioObjectPlugInObject, kObjDevice = 2, kObjStream = 3 };
+enum {
+  kObjPlugIn = kAudioObjectPlugInObject,
+  kObjDevice = 2,
+  kObjOutStream = 3,
+  kObjInStream = 4,
+};
 
 #define kDeviceUID CFSTR("Speaker")
 #define kSampleRate 48000.0
-#define kChannels 2
-#define kBytesPerFrame (kChannels * 2)
+#define kOutChannels 2
+#define kOutBytesPerFrame (kOutChannels * 2)
+#define kInChannels 1
+#define kInBytesPerFrame (kInChannels * 2)
 // The device's clock: a time stamp every kPeriodFrames, counted from when IO started.
 #define kPeriodFrames 4800
 
 static os_log_t gLog;
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t gMicLock = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gRefCount;
 static UInt32 gIOClients;          // guarded by gLock
 static UInt64 gAnchorHostTime;     // guarded by gLock: host time of sample 0
 static UInt64 gPeriods;            // guarded by gLock: time stamps given so far
 static Float64 gHostTicksPerFrame;
+static UInt64 gHostTicksPerSec;
 static int gSpeaker = -1;          // /dev/idroid-audio
+static int gMic = -1;              // /dev/idroid-audio-in (guarded by gMicLock)
+static UInt64 gLastMicOpenTry;     // guarded by gMicLock
+static UInt64 gLastMicRead;        // guarded by gMicLock
 
-static const AudioStreamBasicDescription kFormat = {
+static const AudioStreamBasicDescription kOutFormat = {
     .mSampleRate = kSampleRate,
     .mFormatID = kAudioFormatLinearPCM,
     .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
-    .mBytesPerPacket = kBytesPerFrame,
+    .mBytesPerPacket = kOutBytesPerFrame,
     .mFramesPerPacket = 1,
-    .mBytesPerFrame = kBytesPerFrame,
-    .mChannelsPerFrame = kChannels,
+    .mBytesPerFrame = kOutBytesPerFrame,
+    .mChannelsPerFrame = kOutChannels,
+    .mBitsPerChannel = 16,
+};
+
+static const AudioStreamBasicDescription kInFormat = {
+    .mSampleRate = kSampleRate,
+    .mFormatID = kAudioFormatLinearPCM,
+    .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+    .mBytesPerPacket = kInBytesPerFrame,
+    .mFramesPerPacket = 1,
+    .mBytesPerFrame = kInBytesPerFrame,
+    .mChannelsPerFrame = kInChannels,
     .mBitsPerChannel = 16,
 };
 
@@ -91,7 +118,11 @@ static OSStatus put_array(const void* items, UInt32 count, UInt32 item_size, UIn
 static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress* a, UInt32 qualifierSize,
                          const void* qualifier, UInt32 inSize, UInt32* outSize, void* out) {
   const bool output_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeOutput;
-  static const AudioObjectID kDevice[1] = {kObjDevice}, kStream[1] = {kObjStream};
+  const bool input_side = a->mScope == kAudioObjectPropertyScopeGlobal || a->mScope == kAudioObjectPropertyScopeInput;
+  static const AudioObjectID kDevice[1] = {kObjDevice};
+  static const AudioObjectID kOutStreamArr[1] = {kObjOutStream};
+  static const AudioObjectID kInStreamArr[1] = {kObjInStream};
+  static const AudioObjectID kAllStreams[2] = {kObjOutStream, kObjInStream};
   switch (object) {
     case kObjPlugIn:
       switch (a->mSelector) {
@@ -130,13 +161,20 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           pthread_mutex_unlock(&gLock);
           PUT(UInt32, running);
         }
-        case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+        case kAudioDevicePropertyDeviceCanBeDefaultDevice: PUT(UInt32, output_side || input_side);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: PUT(UInt32, output_side);
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset: PUT(UInt32, 0);
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioDevicePropertyStreams: return put_array(kStream, output_side, sizeof(AudioObjectID), inSize, outSize, out);
-        case kAudioObjectPropertyControlList: return put_array(kStream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioDevicePropertyStreams:
+          if (a->mScope == kAudioObjectPropertyScopeOutput)
+            return put_array(kOutStreamArr, 1, sizeof(AudioObjectID), inSize, outSize, out);
+          if (a->mScope == kAudioObjectPropertyScopeInput)
+            return put_array(kInStreamArr, 1, sizeof(AudioObjectID), inSize, outSize, out);
+          if (a->mScope == kAudioObjectPropertyScopeGlobal)
+            return put_array(kAllStreams, 2, sizeof(AudioObjectID), inSize, outSize, out);
+          return put_array(kAllStreams, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioObjectPropertyControlList: return put_array(kAllStreams, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyNominalSampleRate: PUT(Float64, kSampleRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: {
           static const AudioValueRange kRates[1] = {{kSampleRate, kSampleRate}};
@@ -145,6 +183,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioDevicePropertyIsHidden: PUT(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: PUT(UInt32, kPeriodFrames);
         case kAudioDevicePropertyPreferredChannelsForStereo: {
+          if (a->mScope == kAudioObjectPropertyScopeInput) return kAudioHardwareUnknownPropertyError;
           static const UInt32 kLeftRight[2] = {1, 2};
           *outSize = sizeof kLeftRight;
           if (out) {
@@ -154,37 +193,63 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
           return kAudioHardwareNoError;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-          const UInt32 size = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
+          const bool mono = a->mScope == kAudioObjectPropertyScopeInput;
+          const UInt32 ch = mono ? kInChannels : kOutChannels;
+          const UInt32 size = offsetof(AudioChannelLayout, mChannelDescriptions) + ch * sizeof(AudioChannelDescription);
           *outSize = size;
           if (out) {
             if (inSize < size) return kAudioHardwareBadPropertySizeError;
             AudioChannelLayout* layout = out;
             memset(layout, 0, size);
             layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
-            layout->mNumberChannelDescriptions = kChannels;
-            layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Left;
-            layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            layout->mNumberChannelDescriptions = ch;
+            if (mono) {
+              layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
+            } else {
+              layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Left;
+              layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            }
           }
           return kAudioHardwareNoError;
         }
       }
       break;
-    case kObjStream:
+    case kObjOutStream:
       switch (a->mSelector) {
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioStreamClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjDevice);
-        case kAudioObjectPropertyOwnedObjects: return put_array(kStream, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioObjectPropertyOwnedObjects: return put_array(kOutStreamArr, 0, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
         case kAudioStreamPropertyDirection: PUT(UInt32, 0);  // output
         case kAudioStreamPropertyTerminalType: PUT(UInt32, kAudioStreamTerminalTypeSpeaker);
         case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
         case kAudioStreamPropertyLatency: PUT(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
-        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, kFormat);
+        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, kOutFormat);
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-          static const AudioStreamRangedDescription kFormats[1] = {{kFormat, {kSampleRate, kSampleRate}}};
+          static const AudioStreamRangedDescription kFormats[1] = {{kOutFormat, {kSampleRate, kSampleRate}}};
+          return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
+        }
+      }
+      break;
+    case kObjInStream:
+      switch (a->mSelector) {
+        case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
+        case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioStreamClassID);
+        case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjDevice);
+        case kAudioObjectPropertyOwnedObjects: return put_array(kInStreamArr, 0, sizeof(AudioObjectID), inSize, outSize, out);
+        case kAudioStreamPropertyIsActive: PUT(UInt32, 1);
+        case kAudioStreamPropertyDirection: PUT(UInt32, 1);  // input
+        case kAudioStreamPropertyTerminalType: PUT(UInt32, kAudioStreamTerminalTypeMicrophone);
+        case kAudioStreamPropertyStartingChannel: PUT(UInt32, 1);
+        case kAudioStreamPropertyLatency: PUT(UInt32, 0);
+        case kAudioStreamPropertyVirtualFormat:
+        case kAudioStreamPropertyPhysicalFormat: PUT(AudioStreamBasicDescription, kInFormat);
+        case kAudioStreamPropertyAvailableVirtualFormats:
+        case kAudioStreamPropertyAvailablePhysicalFormats: {
+          static const AudioStreamRangedDescription kFormats[1] = {{kInFormat, {kSampleRate, kSampleRate}}};
           return put_array(kFormats, 1, sizeof(AudioStreamRangedDescription), inSize, outSize, out);
         }
       }
@@ -197,7 +262,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
 
 static bool settable(AudioObjectID object, AudioObjectPropertySelector selector) {
   if (object == kObjDevice) return selector == kAudioDevicePropertyNominalSampleRate;
-  if (object == kObjStream)
+  if (object == kObjOutStream || object == kObjInStream)
     return selector == kAudioStreamPropertyIsActive || selector == kAudioStreamPropertyVirtualFormat ||
            selector == kAudioStreamPropertyPhysicalFormat;
   return false;
@@ -263,15 +328,16 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       return *(const Float64*)inData == kSampleRate ? kAudioHardwareNoError : kAudioHardwareIllegalOperationError;
     case kAudioStreamPropertyIsActive:
       return kAudioHardwareNoError;
-    default: {  // the stream's format: there is one
+    default: {  // the stream's format: one fixed format per stream
       if (inDataSize != sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
+      const AudioStreamBasicDescription* want = (object == kObjInStream) ? &kInFormat : &kOutFormat;
       const AudioStreamBasicDescription* f = inData;
-      bool same = f->mSampleRate == kFormat.mSampleRate && f->mFormatID == kFormat.mFormatID &&
-                  f->mFormatFlags == kFormat.mFormatFlags && f->mChannelsPerFrame == kFormat.mChannelsPerFrame &&
-                  f->mBitsPerChannel == kFormat.mBitsPerChannel;
+      bool same = f->mSampleRate == want->mSampleRate && f->mFormatID == want->mFormatID &&
+                  f->mFormatFlags == want->mFormatFlags && f->mChannelsPerFrame == want->mChannelsPerFrame &&
+                  f->mBitsPerChannel == want->mBitsPerChannel;
       if (!same)
-        os_log(gLog, "format refused: %.0f Hz, flags %#x, %u channels, %u bits", f->mSampleRate, f->mFormatFlags,
-               f->mChannelsPerFrame, f->mBitsPerChannel);
+        os_log(gLog, "format refused on stream %u: %.0f Hz, flags %#x, %u channels, %u bits", object, f->mSampleRate,
+               f->mFormatFlags, f->mChannelsPerFrame, f->mBitsPerChannel);
       return same ? kAudioHardwareNoError : kAudioDeviceUnsupportedFormatError;
     }
   }
@@ -298,11 +364,12 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
+  gHostTicksPerSec = (UInt64)(1e9 * tb.denom / tb.numer);
   gSpeaker = open("/dev/idroid-audio", O_WRONLY | O_CLOEXEC);
-  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kChannels, 16};
+  const UInt32 format[4] = {0x55414449 /* 'IDAU' */, (UInt32)kSampleRate, kOutChannels, 16};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
-  os_log(gLog, "device '%{public}@', %.0f Hz, %d channels, 16-bit: %{public}s", kDeviceUID, kSampleRate, kChannels,
-         gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
+  os_log(gLog, "device '%{public}@', %.0f Hz, %dch out / %dch in, 16-bit: %{public}s", kDeviceUID, kSampleRate,
+         kOutChannels, kInChannels, gSpeaker >= 0 ? "ready" : "no /dev/idroid-audio, the sound goes nowhere");
   return kAudioHardwareNoError;
 }
 
@@ -343,12 +410,24 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
   return kAudioHardwareNoError;
 }
 
+static void mic_close_locked(void) {
+  if (gMic >= 0) {
+    close(gMic);
+    gMic = -1;
+  }
+}
+
 static OSStatus StopIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
   if (device != kObjDevice) return kAudioHardwareBadObjectError;
   pthread_mutex_lock(&gLock);
   if (gIOClients) --gIOClients;
   UInt32 n = gIOClients;
   pthread_mutex_unlock(&gLock);
+  if (n == 0) {
+    pthread_mutex_lock(&gMicLock);
+    mic_close_locked();
+    pthread_mutex_unlock(&gMicLock);
+  }
   os_log(gLog, "IO stopped (client %u, %u running)", client, n);
   return kAudioHardwareNoError;
 }
@@ -370,7 +449,8 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
-  *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
+  *outWillDo = (operation == kAudioServerPlugInIOOperationWriteMix ||
+                operation == kAudioServerPlugInIOOperationReadInput);
   *outWillDoInPlace = true;
   return kAudioHardwareNoError;
 }
@@ -383,10 +463,48 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef driver, AudioObjectI
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, AudioObjectID stream,
                               UInt32 client, UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* cycle,
                               void* mainBuffer, void* secondaryBuffer) {
-  if (operation != kAudioServerPlugInIOOperationWriteMix || stream != kObjStream) return kAudioHardwareNoError;
-  // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
-  // is a cycle lost: this thread does not wait.
-  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+  if (operation == kAudioServerPlugInIOOperationWriteMix && stream == kObjOutStream) {
+    // The mix, in the stream's format. A write that is not taken (nobody reads fast enough)
+    // is a cycle lost: this thread does not wait.
+    if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kOutBytesPerFrame);
+    // If input went idle while playback kept running, close the mic promptly.
+    if (gMic >= 0 && gHostTicksPerSec > 0 && mach_absolute_time() - gLastMicRead > gHostTicksPerSec * 2) {
+      if (pthread_mutex_trylock(&gMicLock) == 0) {
+        if (gMic >= 0 && mach_absolute_time() - gLastMicRead > gHostTicksPerSec * 2) mic_close_locked();
+        pthread_mutex_unlock(&gMicLock);
+      }
+    }
+    return kAudioHardwareNoError;
+  }
+  if (operation == kAudioServerPlugInIOOperationReadInput && stream == kObjInStream) {
+    const size_t need = (size_t)frames * kInBytesPerFrame;
+    uint8_t* dst = (uint8_t*)mainBuffer;
+    size_t got = 0;
+    const UInt64 now = mach_absolute_time();
+    pthread_mutex_lock(&gMicLock);
+    gLastMicRead = now;
+    if (gMic < 0 && (gLastMicOpenTry == 0 || now - gLastMicOpenTry >= gHostTicksPerSec)) {
+      gLastMicOpenTry = now;
+      gMic = open("/dev/idroid-audio-in", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    while (gMic >= 0 && got < need) {
+      ssize_t r = read(gMic, dst + got, need - got);
+      if (r > 0) {
+        got += (size_t)r;
+      } else if (r == 0) {
+        mic_close_locked();
+        break;
+      } else {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+        mic_close_locked();
+        break;
+      }
+    }
+    pthread_mutex_unlock(&gMicLock);
+    if (got < need) memset(dst + got, 0, need - got);
+    return kAudioHardwareNoError;
+  }
   return kAudioHardwareNoError;
 }
 

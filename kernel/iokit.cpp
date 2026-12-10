@@ -26,6 +26,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "shm.h"
 #include "signals.h"
 #include "vm.h"
 
@@ -470,6 +471,366 @@ void add_accelerator() {
   g_nodes.push_back(std::move(n));
 }
 
+// ---- live battery (IOPMPowerSource / AppleSmartBattery) -------------------------------------
+
+int g_battery_node = -1;
+std::mutex g_battery_lock;
+uint32_t g_battery_last_seq = UINT32_MAX;
+int g_battery_notify_pid = 0;
+
+struct BatteryInterest {
+  uint32_t wake_port;
+  bool is_64;
+  uint64_t ref[8];
+};
+std::vector<BatteryInterest> g_battery_interests;
+
+Value make_str(const char* s) {
+  Value v;
+  v.t = Value::kString;
+  v.s = s;
+  return v;
+}
+Value make_bool(bool b) {
+  Value v;
+  v.t = Value::kBool;
+  v.b = b;
+  return v;
+}
+Value make_num(uint64_t n, uint32_t bits = 64) {
+  Value v;
+  v.t = Value::kNumber;
+  v.num = n;
+  v.bits = bits;
+  return v;
+}
+
+void set_prop(Value& dict, const char* key, Value val) {
+  if (dict.t != Value::kDict) dict.t = Value::kDict;
+  for (auto& kv : dict.dict) {
+    if (kv.first == key) {
+      kv.second = std::move(val);
+      return;
+    }
+  }
+  dict.dict.emplace_back(key, std::move(val));
+}
+
+void apply_battery_props_locked(const hostlink::BatteryState& bs) {
+  if (g_battery_node < 0) return;
+  constexpr uint64_t kDesignCap = 3279;  // iPhone14,7 nominal mAh
+  const uint64_t raw_cur = (static_cast<uint64_t>(bs.level) * kDesignCap) / 100;
+  const bool warn = !bs.external_connected && bs.level <= 20;
+  const bool crit = !bs.external_connected && bs.level <= 5;
+  const int64_t amps = bs.is_charging ? 1500 : (bs.external_connected ? 0 : -350);
+  const uint64_t time_empty = bs.external_connected ? 65535 : static_cast<uint64_t>(bs.level) * 6;
+  const uint64_t time_full = bs.is_charging ? static_cast<uint64_t>(100 - bs.level) * 2 : 65535;
+  Value& p = g_nodes[g_battery_node].props;
+  set_prop(p, "CurrentCapacity", make_num(bs.level, 32));
+  set_prop(p, "MaxCapacity", make_num(100, 32));
+  set_prop(p, "DesignCapacity", make_num(kDesignCap, 32));
+  set_prop(p, "AppleRawCurrentCapacity", make_num(raw_cur, 32));
+  set_prop(p, "AppleRawMaxCapacity", make_num(kDesignCap, 32));
+  set_prop(p, "NominalChargeCapacity", make_num(kDesignCap, 32));
+  set_prop(p, "IsCharging", make_bool(bs.is_charging));
+  set_prop(p, "ExternalConnected", make_bool(bs.external_connected));
+  set_prop(p, "AppleRawExternalConnected", make_bool(bs.external_connected));
+  set_prop(p, "ExternalChargeCapable", make_bool(bs.external_connected));
+  set_prop(p, "FullyCharged", make_bool(bs.fully_charged));
+  set_prop(p, "BatteryInstalled", make_bool(bs.battery_present));
+  set_prop(p, "AtWarnLevel", make_bool(warn));
+  set_prop(p, "AtCriticalLevel", make_bool(crit));
+  set_prop(p, "Voltage", make_num(bs.voltage_mv, 32));
+  set_prop(p, "AppleRawBatteryVoltage", make_num(bs.voltage_mv, 32));
+  set_prop(p, "Temperature", make_num(static_cast<uint64_t>(static_cast<int64_t>(bs.temperature_cC)), 32));
+  set_prop(p, "Amperage", make_num(static_cast<uint64_t>(amps), 64));
+  set_prop(p, "InstantAmperage", make_num(static_cast<uint64_t>(amps), 64));
+  set_prop(p, "TimeRemaining", make_num(time_empty, 32));
+  set_prop(p, "AvgTimeToEmpty", make_num(time_empty, 32));
+  set_prop(p, "AvgTimeToFull", make_num(time_full, 32));
+  set_prop(p, "UpdateTime", make_num(bs.update_time, 64));
+
+  Value bdata;
+  bdata.t = Value::kDict;
+  set_prop(bdata, "CurrentCapacity", make_num(bs.level, 32));
+  set_prop(bdata, "MaxCapacity", make_num(100, 32));
+  set_prop(bdata, "DesignCapacity", make_num(kDesignCap, 32));
+  set_prop(bdata, "FullChargeCapacity", make_num(kDesignCap, 32));
+  set_prop(bdata, "NominalChargeCapacity", make_num(kDesignCap, 32));
+  set_prop(bdata, "AppleRawCurrentCapacity", make_num(raw_cur, 32));
+  set_prop(bdata, "AppleRawMaxCapacity", make_num(kDesignCap, 32));
+  set_prop(bdata, "RemainingCapacity", make_num(raw_cur, 32));
+  set_prop(bdata, "FullyCharged", make_num(bs.fully_charged ? 1 : 0, 32));
+  set_prop(p, "BatteryData", std::move(bdata));
+
+  Value adapter;
+  adapter.t = Value::kDict;
+  if (bs.external_connected) {
+    const bool wireless = bs.plugged_type == 4;
+    // kIOPSFamilyCodeUSBAdapter (0xe0004003) / kIOPSFamilyCodeUSBDevice (0xe0004002)
+    set_prop(adapter, "FamilyCode", make_num(bs.plugged_type == 2 ? 0xe0004002ull : 0xe0004003ull, 64));
+    set_prop(adapter, "Watts", make_num(wireless ? 15 : 20, 32));
+    set_prop(adapter, "AdapterVoltage", make_num(5000, 32));
+    set_prop(adapter, "Current", make_num(3000, 32));
+    set_prop(adapter, "IsWireless", make_bool(wireless));
+    set_prop(adapter, "Description", make_str(wireless ? "wireless charger" : "usb charger"));
+  } else {
+    set_prop(adapter, "FamilyCode", make_num(0, 64));
+    set_prop(adapter, "Watts", make_num(0, 32));
+    set_prop(adapter, "IsWireless", make_bool(false));
+  }
+  set_prop(p, "AdapterDetails", std::move(adapter));
+}
+
+void refresh_battery_props() {
+  if (g_battery_node < 0) return;
+  hostlink::BatteryState bs{};
+  bool live = hostlink::battery_state(&bs);
+  std::lock_guard<std::mutex> hold(g_battery_lock);
+  if (live && bs.seq == g_battery_last_seq) return;
+  if (!live && g_battery_last_seq != UINT32_MAX) return;
+  apply_battery_props_locked(bs);
+  g_battery_last_seq = live ? bs.seq : 0;
+}
+
+bool send_battery_interest_msg(const BatteryInterest& bi) {
+  constexpr uint32_t kMsgId = 53;              // kOSNotificationMessageID
+  constexpr uint32_t kServiceMsgType = 160;    // kIOServiceMessageNotificationType
+  constexpr uint32_t kPropChange = 0xe0000130; // kIOMessageServicePropertyChange
+  if (bi.is_64) {
+    struct __attribute__((packed)) Msg64 {
+      uint32_t bits, size, remote, local, voucher, id;
+      uint32_t content_size, notif_type;
+      uint64_t ref[8];
+      uint32_t msg_type;
+      uint64_t msg_arg;
+    } m{};
+    m.bits = 20;  // MACH_MSG_TYPE_MAKE_SEND
+    m.size = sizeof m;
+    m.remote = bi.wake_port;
+    m.id = kMsgId;
+    m.content_size = 12;  // sizeof(IOServiceInterestContent64) packed(4)
+    m.notif_type = kServiceMsgType;
+    memcpy(m.ref, bi.ref, sizeof m.ref);
+    m.msg_type = kPropChange;
+    m.msg_arg = 0;
+    uint64_t r = ipc::kernel_send(bi.wake_port, 20, reinterpret_cast<const uint8_t*>(&m), sizeof m);
+    if (r == ipc::MACH_SEND_INVALID_DEST) {
+      m.bits = 19;  // MACH_MSG_TYPE_COPY_SEND
+      r = ipc::kernel_send(bi.wake_port, 19, reinterpret_cast<const uint8_t*>(&m), sizeof m);
+    }
+    return r == ipc::MACH_MSG_SUCCESS;
+  }
+  struct __attribute__((packed)) Msg32 {
+    uint32_t bits, size, remote, local, voucher, id;
+    uint32_t content_size, notif_type;
+    uint32_t ref[8];
+    uint32_t msg_type;
+    uint32_t msg_arg;
+  } m{};
+  m.bits = 20;
+  m.size = sizeof m;
+  m.remote = bi.wake_port;
+  m.id = kMsgId;
+  m.content_size = 8;
+  m.notif_type = kServiceMsgType;
+  for (int i = 0; i < 8; ++i) m.ref[i] = static_cast<uint32_t>(bi.ref[i]);
+  m.msg_type = kPropChange;
+  m.msg_arg = 0;
+  uint64_t r = ipc::kernel_send(bi.wake_port, 20, reinterpret_cast<const uint8_t*>(&m), sizeof m);
+  if (r == ipc::MACH_SEND_INVALID_DEST) {
+    m.bits = 19;
+    r = ipc::kernel_send(bi.wake_port, 19, reinterpret_cast<const uint8_t*>(&m), sizeof m);
+  }
+  return r == ipc::MACH_MSG_SUCCESS;
+}
+
+void* battery_notify_main(void*) {
+  std::atomic<uint32_t>* seq_word = hostlink::battery_seq_word();
+  if (!seq_word) return nullptr;
+  uint32_t seen = seq_word->load(std::memory_order_acquire) & ~1u;
+  while (true) {
+    uint32_t cur = seq_word->load(std::memory_order_acquire);
+    if ((cur & 1u) == 0 && cur != seen) {
+      seen = cur;
+      refresh_battery_props();
+      std::vector<BatteryInterest> targets;
+      {
+        std::lock_guard<std::mutex> hold(g_battery_lock);
+        targets = g_battery_interests;
+      }
+      std::vector<uint32_t> dead_ports;
+      for (const BatteryInterest& bi : targets) {
+        if (!send_battery_interest_msg(bi)) dead_ports.push_back(bi.wake_port);
+      }
+      if (!dead_ports.empty()) {
+        std::lock_guard<std::mutex> hold(g_battery_lock);
+        for (uint32_t dp : dead_ports) {
+          for (auto it = g_battery_interests.begin(); it != g_battery_interests.end(); ) {
+            if (it->wake_port == dp) it = g_battery_interests.erase(it);
+            else ++it;
+          }
+        }
+      }
+    } else {
+      shm::wait(seq_word, cur, 2000000000ll);  // 2 s wakeup cadence
+    }
+  }
+  return nullptr;
+}
+
+void ensure_battery_watcher() {
+  std::lock_guard<std::mutex> hold(g_battery_lock);
+  if (g_battery_notify_pid == getpid()) return;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (create_host_thread(&t, &attr, battery_notify_main, nullptr) == 0) g_battery_notify_pid = getpid();
+  pthread_attr_destroy(&attr);
+}
+
+void add_battery_service() {
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleSmartBattery" || g_nodes[i].cls == "IOPMPowerSource") {
+      g_battery_node = static_cast<int>(i);
+      return;
+    }
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+  Node n;
+  n.name = "AppleSmartBattery";
+  n.cls = "AppleSmartBattery";
+  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", make_str("AppleSmartBattery")},
+      {"IOProviderClass", make_str("AppleARMPE")},
+      {"IOMatchCategory", make_str("IOPMPowerSource")},
+      {"IOUserClientClass", make_str("AppleSmartBatteryManagerUserClient")},
+      {"built-in", make_bool(true)},
+      {"DeviceName", make_str("bq27545")},
+      {"Serial", make_str("F2LXJ0NN0D27BAT")},
+      {"Location", make_num(0, 32)},
+      {"CycleCount", make_num(10, 32)},
+      {"AdapterInfo", make_num(0, 32)},
+  };
+  n.parent = platform;
+  g_battery_node = static_cast<int>(g_nodes.size());
+  g_nodes[platform].children.push_back(g_battery_node);
+  g_nodes.push_back(std::move(n));
+  refresh_battery_props();
+}
+
+// Motion sensor HID services (accelerometer & gyroscope) backed by Android SensorManager.
+constexpr uint32_t kUsagePageAppleVendor = 0xFF00;
+constexpr uint32_t kUsageAccel = 0x0003;
+constexpr uint32_t kUsageGyro = 0x0009;
+
+void add_motion_services() {
+  int platform = -1;
+  uint64_t top = 0;
+  bool has_accel = false, has_gyro = false;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].name == "accelerometer") has_accel = true;
+    if (g_nodes[i].name == "gyroscope") has_gyro = true;
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+  auto make_pair = [](uint32_t page, uint32_t usage) {
+    Value d;
+    d.t = Value::kDict;
+    d.dict = {{"DeviceUsagePage", make_num(page, 64)}, {"DeviceUsage", make_num(usage, 64)}};
+    return d;
+  };
+  auto make_sensor = [&](const char* name, const char* product, uint32_t page, uint32_t usage,
+                         std::vector<Value> pairs, uint64_t event_mask) {
+    Node n;
+    n.name = name;
+    n.cls = "IOHIDEventDriver";
+    n.chain = {"IOHIDEventDriver", "IOHIDEventService", "IOService", "IORegistryEntry", "OSObject"};
+    n.id = ++top;
+    n.planes = 1;
+    Value arr;
+    arr.t = Value::kArray;
+    arr.arr = std::move(pairs);
+    n.props.t = Value::kDict;
+    n.props.dict = {
+        {"IOClass", make_str("IOHIDEventDriver")},
+        {"IOProviderClass", make_str("IOHIDInterface")},
+        {"IOUserClientClass", make_str("IOHIDEventServiceUserClient")},
+        {"HIDServiceSupport", make_bool(true)},
+        {"Built-In", make_bool(true)},
+        {"Transport", make_str("SPI")},
+        {"Product", make_str(product)},
+        {"Manufacturer", make_str("Apple Inc.")},
+        {"VendorID", make_num(0x05AC, 64)},
+        {"ProductID", make_num(0, 64)},
+        {"LocationID", make_num(0, 64)},
+        {"PrimaryUsagePage", make_num(page, 64)},
+        {"PrimaryUsage", make_num(usage, 64)},
+        {"DeviceUsagePairs", std::move(arr)},
+        {"ReportInterval", make_num(25000, 64)},
+        {"IOHIDEventTypeMask", make_num(event_mask, 64)},
+    };
+    n.parent = platform;
+    g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+    g_nodes.push_back(std::move(n));
+  };
+  if (!has_accel) {
+    make_sensor("accelerometer", "Accelerometer", kUsagePageAppleVendor, kUsageAccel,
+                {make_pair(kUsagePageAppleVendor, kUsageAccel), make_pair(0x0020, 0x0073),
+                 make_pair(kUsagePageAppleVendor, 0x0008)},
+                (1ull << 13) | (1ull << 10));
+  }
+  if (!has_gyro) {
+    make_sensor("gyroscope", "Gyroscope", kUsagePageAppleVendor, kUsageGyro,
+                {make_pair(kUsagePageAppleVendor, kUsageGyro), make_pair(0x0020, 0x0076)},
+                1ull << 20);
+  }
+}
+
+void add_network_stack() {
+  int platform = -1;
+  uint64_t top = 0;
+  bool has_net_stack = false;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "IONetworkStack" || g_nodes[i].name == "IONetworkStack") has_net_stack = true;
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+  auto& ch = g_nodes[platform].chain;
+  bool has_pe = false;
+  for (const auto& s : ch)
+    if (s == "IOPlatformExpertDevice") has_pe = true;
+  if (!has_pe) ch.insert(ch.begin() + (ch.empty() ? 0 : 1), "IOPlatformExpertDevice");
+  if (has_net_stack) return;
+  Node n;
+  n.name = "IONetworkStack";
+  n.cls = "IONetworkStack";
+  n.chain = {"IONetworkStack", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", make_str("IONetworkStack")},
+      {"IOProviderClass", make_str("IOResources")},
+      {"IOMatchCategory", make_str("IONetworkStack")},
+      {"IOUserClientClass", make_str("IONetworkStackUserClient")},
+  };
+  n.parent = platform;
+  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -493,6 +854,9 @@ void load() {
   if (!BinParser(buf.data(), buf.size()).parse(&root)) fatal("IOKit registry: bad file");
   add_node(root, -1);
   add_accelerator();
+  add_battery_service();
+  add_motion_services();
+  add_network_stack();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -979,6 +1343,8 @@ void swap_end(Swap swap) {
   g_swaps_changed.notify_all();
 }
 
+int g_sensor_watcher_pid = 0;
+
 }  // namespace
 
 void reset_after_fork() {
@@ -987,6 +1353,10 @@ void reset_after_fork() {
   new (&g_swaps_changed) std::condition_variable();
   g_swaps.clear();
   g_swaps_pid = 0;
+  new (&g_battery_lock) std::mutex();
+  g_battery_interests.clear();
+  g_battery_notify_pid = 0;
+  g_sensor_watcher_pid = 0;
 }
 
 namespace {
@@ -1013,20 +1383,24 @@ constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
 struct HidService {
   int node = -1;
   uint32_t usage_page = 0;       // PrimaryUsagePage: which of the host's events it reports
+  uint32_t usage = 0;            // PrimaryUsage: disambiguates sensors on the same page (0xFF00)
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
 };
 std::mutex g_hid_lock;
 std::vector<HidService> g_hid;   // the services with a client
 struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
+uint32_t g_accel_seq = 0;
+uint32_t g_gyro_seq = 0;
 
-// The service of a node (made on first use), or of a usage page. Lock held.
+// The service of a node (made on first use), or of a usage page (+ optional usage). Lock held.
 HidService* hid_service(int node) {
   for (auto& h : g_hid)
     if (h.node == node) return &h;
   HidService h;
   h.node = node;
   if (const Value* v = g_nodes[node].props.get("PrimaryUsagePage")) h.usage_page = static_cast<uint32_t>(v->num);
+  if (const Value* v = g_nodes[node].props.get("PrimaryUsage")) h.usage = static_cast<uint32_t>(v->num);
   g_hid.push_back(h);
   return &g_hid.back();
 }
@@ -1034,6 +1408,12 @@ HidService* hid_service(int node) {
 HidService* hid_service_for_page(uint32_t page) {
   for (auto& h : g_hid)
     if (h.usage_page == page) return &h;
+  return nullptr;
+}
+
+HidService* hid_service_for(uint32_t page, uint32_t usage) {
+  for (auto& h : g_hid)
+    if (h.usage_page == page && h.usage == usage) return &h;
   return nullptr;
 }
 
@@ -1148,6 +1528,30 @@ struct HidKeyboardEventData {  // IOHIDKeyboardEventData, 32 bytes
   uint32_t down, flags, press_count;
 };
 static_assert(sizeof(HidKeyboardEventData) == 32);
+
+struct HidMotionEventData {  // IOHIDAccelerometerEventData / IOHIDGyroEventData, 40 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t x, y, z;          // Q16 fixed-point (IOFixed = value * 65536)
+  uint32_t motion_type;
+  uint32_t motion_subtype;
+  uint32_t sequence;
+};
+static_assert(sizeof(HidMotionEventData) == 40);
+
+struct HidOrientationEventData {  // IOHIDOrientationEventData, 36 bytes
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  int32_t v0, v1, v2, v3;
+  uint32_t orientation_type;  // 1 = kIOHIDOrientationTypeCMUsage (device orientation)
+};
+static_assert(sizeof(HidOrientationEventData) == 36);
+
+int32_t float_to_q16(float v) {
+  if (v > 32767.0f) v = 32767.0f;
+  if (v < -32767.0f) v = -32767.0f;
+  return static_cast<int32_t>(v * 65536.0f);
+}
 
 constexpr uint32_t kHidOptAbsolute = 1;
 
@@ -1272,12 +1676,85 @@ void input_from_host(const hostlink::Input& in) {
   }
 }
 
+void motion_from_host(const hostlink::SensorSample& s) {
+  std::lock_guard<std::mutex> hold(g_hid_lock);
+  constexpr uint32_t kEventTypeOrientation = 10;
+  constexpr uint32_t kEventTypeAccelerometer = 13;
+  constexpr uint32_t kEventTypeGyro = 20;
+  if (s.kind == hostlink::SensorSample::kAccel || s.kind == hostlink::SensorSample::kGyro) {
+    const bool accel = s.kind == hostlink::SensorSample::kAccel;
+    HidService* d = hid_service_for(kUsagePageAppleVendor, accel ? kUsageAccel : kUsageGyro);
+    if (!d || !d->queue) return;
+    struct {
+      HidEventHeader h;
+      HidMotionEventData e;
+    } __attribute__((packed)) q{};
+    q.h.timestamp = mach_time_of(s.time_ns);
+    q.h.sender = g_nodes[d->node].id;
+    q.h.options = kHidOptAbsolute;
+    q.h.event_count = 1;
+    q.e.size = sizeof q.e;
+    q.e.type = accel ? kEventTypeAccelerometer : kEventTypeGyro;
+    q.e.options = kHidOptAbsolute;
+    q.e.x = float_to_q16(s.x);
+    q.e.y = float_to_q16(s.y);
+    q.e.z = float_to_q16(s.z);
+    q.e.sequence = accel ? ++g_accel_seq : ++g_gyro_seq;
+    hid_enqueue(*d, &q, sizeof q);
+  } else if (s.kind == hostlink::SensorSample::kOrientation) {
+    HidService* d = hid_service_for(kUsagePageAppleVendor, kUsageAccel);
+    if (!d || !d->queue) return;
+    struct {
+      HidEventHeader h;
+      HidOrientationEventData e;
+    } __attribute__((packed)) q{};
+    q.h.timestamp = mach_time_of(s.time_ns);
+    q.h.sender = g_nodes[d->node].id;
+    q.h.options = kHidOptAbsolute;
+    q.h.event_count = 1;
+    q.e.size = sizeof q.e;
+    q.e.type = kEventTypeOrientation;
+    q.e.options = kHidOptAbsolute;
+    q.e.v0 = static_cast<int32_t>(s.value);
+    q.e.orientation_type = 1;  // device orientation usage
+    hid_enqueue(*d, &q, sizeof q);
+  }
+}
+
+void* sensor_watcher_main(void*) {
+  std::atomic<uint32_t>* seq_word = hostlink::sensor_seq_word();
+  if (!seq_word) return nullptr;
+  uint32_t cursor = seq_word->load(std::memory_order_acquire);
+  hostlink::SensorSample batch[16];
+  while (true) {
+    uint32_t n = hostlink::sensor_read(&cursor, batch, 16);
+    if (n > 0) {
+      for (uint32_t i = 0; i < n; ++i) motion_from_host(batch[i]);
+    } else {
+      shm::wait(seq_word, cursor, 1000000000ll);  // 1 s fallback wakeup
+    }
+  }
+  return nullptr;
+}
+
+// Lock held (g_hid_lock).
+void ensure_sensor_watcher_locked() {
+  if (g_sensor_watcher_pid == getpid()) return;
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  if (create_host_thread(&t, &attr, sensor_watcher_main, nullptr) == 0) g_sensor_watcher_pid = getpid();
+  pthread_attr_destroy(&attr);
+}
+
 // User clients: services that accept io_connect_method without doing anything need a
 // class name here; the rest answer kIOReturnUnsupported.
 // Accepting clients answer success with zeroed outputs of the sizes asked for.
 bool accepting(const std::string& cls) {
   return cls == "AppleMobileFileIntegrity" || cls == "IOKitDiagnostics" || cls == "AppleSEPManager" ||
-         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim";
+         cls == "AppleKeyStore" || cls == "IOPMrootDomain" || cls == "IOMobileFramebufferShim" ||
+         cls == "AppleSmartBattery";
 }
 
 // The layout properties of an IOSurface creation dictionary.
@@ -1429,11 +1906,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.ports.push_back(iterator_port(found));
       return true;
     }
-    case 2850: case 2869:  // io_service_add_interest_notification(_64)
-      // The notification object: nothing here changes state, so it never fires. A null
-      // object reads as a failure (IORegisterForSystemPower's callers give up).
+    case 2850: case 2869: {  // io_service_add_interest_notification(_64)
+      if (node >= 0 && node == g_battery_node && rq.nports >= 1 && rq.ports[0]) {
+        std::string interest = rd.cstr();
+        uint32_t ref_cnt = rd.u32();
+        BatteryInterest bi{};
+        bi.wake_port = rq.ports[0];
+        bi.is_64 = (rq.id == 2869);
+        for (uint32_t k = 0; k < ref_cnt && k < 8; ++k) bi.ref[k] = bi.is_64 ? rd.u64() : rd.u32();
+        {
+          std::lock_guard<std::mutex> hold(g_battery_lock);
+          g_battery_interests.push_back(bi);
+        }
+        ensure_battery_watcher();
+        ILOG(kMissing, "IOKit battery interest %s on port %#x", interest.c_str(), bi.wake_port);
+      }
+      // A null notification object reads as a failure (IORegisterForSystemPower's callers give up).
       out.ports.push_back(iterator_port({}));
       return true;
+    }
     case 2809: {  // io_registry_entry_from_path
       std::string p = rd.cstr();
       int i = from_path(p);
@@ -1513,9 +2004,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (!need_node()) return true;
       std::string nm = rd.cstr();
       uint32_t cap = rd.u32();
-      const Value* v = g_nodes[node].props.get(nm.c_str());
+      if (node == g_battery_node) refresh_battery_props();
       std::string bytes;
-      if (!v || !prop_bytes(*v, &bytes)) { out.ret = v ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
+      bool found = false, ok = false;
+      {
+        std::unique_lock<std::mutex> bhold(g_battery_lock, std::defer_lock);
+        if (node == g_battery_node) bhold.lock();
+        const Value* v = g_nodes[node].props.get(nm.c_str());
+        found = v != nullptr;
+        ok = found && prop_bytes(*v, &bytes);
+      }
+      if (!ok) { out.ret = found ? kIOReturnBadArgument : kIOReturnNotFound; return true; }
       if (bytes.size() > cap) bytes.resize(cap);
       out.inband(bytes.data(), static_cast<uint32_t>(bytes.size()));
       return true;
@@ -1533,23 +2032,31 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         nm = rd.cstr();
         options = rd.u32();
       }
-      const Value* v = nullptr;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
-        v = g_nodes[c].props.get(nm.c_str());
+      if (node == g_battery_node) refresh_battery_props();
+      Value val;
+      bool found = false;
+      {
+        std::unique_lock<std::mutex> bhold(g_battery_lock, std::defer_lock);
+        if (node == g_battery_node) bhold.lock();
+        const Value* v = nullptr;
+        for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
+          v = g_nodes[c].props.get(nm.c_str());
+        if (v) { val = *v; found = true; }
+      }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
           (log_on(Log::kTrap) || !said_before(std::hash<std::string>()(nm) * 31 + static_cast<uint64_t>(node))))
-        logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), v ? "found" : "not found");
-      if (!v) { out.ret = kIOReturnNotFound; return true; }
+        logf("IOKit property %s of %s: %s", nm.c_str(), g_nodes[node].name.c_str(), found ? "found" : "not found");
+      if (!found) { out.ret = kIOReturnNotFound; return true; }
       std::vector<uint8_t> bytes;
       if (rq.id == 2805 || rq.id == 2855) {
         std::string x;
-        xml(x, *v);
+        xml(x, val);
         bytes.assign(x.begin(), x.end());
         bytes.push_back(0);
       } else {
-        bytes = serialize(*v);
+        bytes = serialize(val);
       }
       if (rq.id == 2889) {
         uint64_t buf = rd.u64(), bufsize = rd.u64();
@@ -1571,7 +2078,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     }
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
-      Value all = g_nodes[node].props;
+      if (node == g_battery_node) refresh_battery_props();
+      Value all;
+      {
+        std::unique_lock<std::mutex> bhold(g_battery_lock, std::defer_lock);
+        if (node == g_battery_node) bhold.lock();
+        all = g_nodes[node].props;
+      }
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {
@@ -1667,9 +2180,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], "IOHIDEventService")) {
         if (type != kHidEventServiceClientType) { out.ret = kIOReturnUnsupported; return true; }
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(node);
+        HidService* h = hid_service(node);
         hostlink::set_input_sink(input_from_host);
         hostlink::start();
+        if (h->usage_page == kUsagePageAppleVendor || h->usage_page == 0x0020) ensure_sensor_watcher_locked();
       }
       out.ports.push_back(ipc::kobject_port(Kobj::kIoConnect, g_conns.size() - 1));
       out.u32(0);  // result
