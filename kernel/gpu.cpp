@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -396,6 +397,12 @@ void tell_gone_ports() {
   ::close(fd);
 }
 
+uint64_t monotonic_ns() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
 int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                     uint64_t struct_out_max, std::vector<uint64_t>& out,
                     std::vector<uint8_t>& struct_out, gpulink::Op op = gpulink::kMethod) {
@@ -417,7 +424,11 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
         const uint32_t prod = s->bell_prod.load(std::memory_order_relaxed);
         const uint32_t cons = s->bell_cons.load(std::memory_order_acquire);
         if (prod - cons < gpulink::kDoorbellRingSize) {
-          s->bell_ring[prod & gpulink::kDoorbellRingMask] = static_cast<uint32_t>(in[0]);
+          const uint64_t now_ns = monotonic_ns();
+          gpulink::DoorbellSlot& slot = s->bell_ring[prod & gpulink::kDoorbellRingMask];
+          slot.ring_id = static_cast<uint32_t>(in[0]);
+          slot.pad = 0;
+          slot.ts_ns = now_ns;
           s->bell_prod.store(prod + 1, std::memory_order_release);
           std::atomic_thread_fence(std::memory_order_seq_cst);
           if (s->bell_sleeping.load(std::memory_order_relaxed) != 0) {
@@ -510,8 +521,15 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
   gpulink::Reply rp{};
-  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out);
+  int block_fd = -1;
+  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out, &block_fd);
   give_connection(fd, generation, answered);
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } block_fd_guard{block_fd};
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
@@ -533,10 +551,12 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     }
   }
   if (rp.map_size != 0) {
+    const int map_fd = block_fd >= 0 ? block_fd : g_region_fd;
+    const off_t map_off = block_fd >= 0 ? 0 : static_cast<off_t>(rp.map_offset);
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+             MAP_SHARED | MAP_FIXED, map_fd, map_off) == MAP_FAILED) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;

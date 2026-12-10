@@ -2,7 +2,11 @@
 
 package dev.idroid.panel;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.WindowInsets;
@@ -12,12 +16,20 @@ import android.window.BackEvent;
 import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /**
  * The iPhone that runs on this device: boots it (Kernel) and shows its screen, on the whole
  * of this one's, with its sound. The Android volume keys are the phone's volume keys; there
  * is no side button (iOS is set not to lock: tools/fwprep/data.go).
  */
 public final class MainActivity extends Activity {
+    static final String PREFS = "idroid_prefs";
+    static final String PREF_ASKED_PREFIX = "perm_asked_";
+    private static final int REQ_PERMISSIONS = 101;
+    private static final int REQ_CAMERA_ON_USE = 102;
+
     private PanelLink link;
     private AudioLink sound;
     private NetLink net;
@@ -25,6 +37,8 @@ public final class MainActivity extends Activity {
     private CameraLink camera;
     private PanelView panel;
     private HomeReady homeReady;
+    private boolean promptedOnLaunch;
+    private boolean promptedCameraOnUse;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -47,16 +61,61 @@ public final class MainActivity extends Activity {
         panel.setLink(link);
         homeReady = new HomeReady(this, panel);
         setContentView(panel);
-        java.util.List<String> want = new java.util.ArrayList<>();
-        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
-            want.add(android.Manifest.permission.RECORD_AUDIO);
-        if (checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED)
-            want.add(android.Manifest.permission.CAMERA);
-        if (!want.isEmpty()) requestPermissions(want.toArray(new String[0]), 101);
-        if (android.os.Build.VERSION.SDK_INT >= 34) followBackGestures();
-        else if (android.os.Build.VERSION.SDK_INT >= 33) takeBack();
+        if (Build.VERSION.SDK_INT >= 34) followBackGestures();
+        else if (Build.VERSION.SDK_INT >= 33) takeBack();
         if (savedInstanceState == null) Installer.handle(this, getIntent());  // IPA files (InstallActivity)
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
+    }
+
+    private void requestUnaskedPermissions() {
+        if (promptedOnLaunch) return;
+        promptedOnLaunch = true;
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        List<String> want = new ArrayList<>();
+        List<String> candidates = new ArrayList<>();
+        candidates.add(Manifest.permission.CAMERA);
+        candidates.add(Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33) candidates.add(Manifest.permission.POST_NOTIFICATIONS);
+        for (String perm : candidates) {
+            if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+                    && !prefs.getBoolean(PREF_ASKED_PREFIX + perm, false)) {
+                want.add(perm);
+            }
+        }
+        if (want.isEmpty()) return;
+        SharedPreferences.Editor ed = prefs.edit();
+        for (String perm : want) ed.putBoolean(PREF_ASKED_PREFIX + perm, true);
+        ed.apply();
+        requestPermissions(want.toArray(new String[0]), REQ_PERMISSIONS);
+    }
+
+    private void requestCameraPermissionOnUse() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || promptedCameraOnUse) return;
+            if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) return;
+            SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+            boolean asked = prefs.getBoolean(PREF_ASKED_PREFIX + Manifest.permission.CAMERA, false);
+            if (asked && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) return;
+            promptedCameraOnUse = true;
+            prefs.edit().putBoolean(PREF_ASKED_PREFIX + Manifest.permission.CAMERA, true).apply();
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, REQ_CAMERA_ON_USE);
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMISSIONS || requestCode == REQ_CAMERA_ON_USE) {
+            if (camera != null) camera.onPermissionChanged();
+            if (sound != null) sound.onPermissionChanged();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (camera != null) camera.onPermissionChanged();
+        if (sound != null) sound.onPermissionChanged();
     }
 
     @Override
@@ -169,17 +228,19 @@ public final class MainActivity extends Activity {
         hardware = new HardwareLink(this);
         hardware.start();
         camera = new CameraLink(this);
+        camera.setOnPermissionNeeded(this::requestCameraPermissionOnUse);
         camera.start();
+        requestUnaskedPermissions();
     }
 
     @Override
     protected void onStop() {
         if (camera != null) camera.stop();
         if (hardware != null) hardware.stop();
-        sound.stop();
+        if (sound != null) sound.stop();
         if (net != null) net.stop();
-        link.stop();
-        homeReady.stop();
+        if (link != null) link.stop();
+        if (homeReady != null) homeReady.stop();
         link = new PanelLink(panel);
         panel.setLink(link);
         super.onStop();

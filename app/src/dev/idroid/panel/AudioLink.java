@@ -32,7 +32,8 @@ final class AudioLink {
     private static final int MIC_FORMAT = 0x494D4449;  // 'IDMI'
 
     private final Context context;
-    private volatile boolean running = true;
+    private final Object micPermLock = new Object();
+    private volatile boolean running;
     private volatile HostSocket socket;
     private volatile HostSocket micSocket;
     private Thread thread;
@@ -46,7 +47,9 @@ final class AudioLink {
         this.context = context != null ? context.getApplicationContext() : null;
     }
 
-    void start() {
+    synchronized void start() {
+        if (running) return;
+        running = true;
         thread = new Thread(this::run, "audio-link");
         thread.start();
         if (context != null) {
@@ -55,14 +58,36 @@ final class AudioLink {
         }
     }
 
-    void stop() {
+    synchronized void stop() {
+        if (!running) return;
         running = false;
         HostSocket s = socket;
         if (s != null) s.close();
         HostSocket ms = micSocket;
         if (ms != null) ms.close();
-        if (thread != null) thread.interrupt();
-        if (micThread != null) micThread.interrupt();
+        synchronized (micPermLock) {
+            micPermLock.notifyAll();
+        }
+        if (thread != null) {
+            thread.interrupt();
+            thread = null;
+        }
+        if (micThread != null) {
+            micThread.interrupt();
+            micThread = null;
+        }
+    }
+
+    void onPermissionChanged() {
+        if (!running || context == null) return;
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            synchronized (micPermLock) {
+                micPermLock.notifyAll();
+            }
+        } else {
+            HostSocket ms = micSocket;
+            if (ms != null) ms.close();
+        }
     }
 
     private void run() {
@@ -146,10 +171,13 @@ final class AudioLink {
         byte[] header = new byte[16];
         while (running) {
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                try {
-                    Thread.sleep(1500);
-                } catch (InterruptedException e) {
-                    return;
+                synchronized (micPermLock) {
+                    if (!running) return;
+                    try {
+                        micPermLock.wait(1500);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                 }
                 continue;
             }

@@ -708,7 +708,18 @@ void* camera_main(void* arg) {
   int big = 2 << 20;
   setsockopt(guest, SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
   const bool is_unix = use_unix_hostlink();
-  int ls = listen_host_channel("camera", 5, true);
+  int ls = -1;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    ls = listen_host_channel("camera", 5, true);
+    if (ls >= 0) break;
+    struct timespec ts = {0, 20 * 1000 * 1000};  // 20 ms for a previous holder's close() to finish
+    nanosleep(&ts, nullptr);
+  }
+  if (ls < 0) {
+    logf("ikernel: camera link: failed to listen on camera channel (%s)", strerror(errno));
+    close(guest);
+    return nullptr;
+  }
 
   int client = -1;
   std::vector<uint8_t> to_client;
@@ -805,8 +816,10 @@ void* camera_main(void* arg) {
           if (magic == kCamCtrlMagic) {
             memcpy(last_cmd, cmd_in, 16);
             has_active_cmd = (cmd != 0);
-            if (!has_active_cmd) pending_frame.clear();
+            if (!has_active_cmd || cmd == 2) pending_frame.clear();
             if (client >= 0) to_client.insert(to_client.end(), cmd_in, cmd_in + 16);
+          } else {
+            logf("ikernel: camera link: bad control magic %#x", magic);
           }
         }
       }
@@ -832,11 +845,19 @@ void* camera_main(void* arg) {
           hdr_have += static_cast<size_t>(r);
           if (hdr_have < sizeof hdr_in) break;
           hdr_have = 0;
-          uint32_t magic = 0, payload_size = 0;
+          uint32_t magic = 0, width = 0, height = 0, y_stride = 0, payload_size = 0;
           memcpy(&magic, hdr_in, 4);
+          memcpy(&width, hdr_in + 8, 4);
+          memcpy(&height, hdr_in + 12, 4);
+          memcpy(&y_stride, hdr_in + 16, 4);
           memcpy(&payload_size, hdr_in + 20, 4);
-          if (magic != kCamFrameMagic || payload_size == 0 || payload_size > kCamMaxPayload) {
-            logf("ikernel: camera link: bad frame header (magic=%#x size=%u)", magic, payload_size);
+          const uint64_t min_payload =
+              static_cast<uint64_t>(y_stride) * height + static_cast<uint64_t>(y_stride) * (height / 2);
+          if (magic != kCamFrameMagic || width == 0 || height == 0 || (width & 1u) != 0 || (height & 1u) != 0 ||
+              y_stride < width || payload_size == 0 || payload_size > kCamMaxPayload ||
+              payload_size < min_payload) {
+            logf("ikernel: camera link: bad frame header (magic=%#x %ux%u stride=%u size=%u)",
+                 magic, width, height, y_stride, payload_size);
             drop_client();
             break;
           }
@@ -853,7 +874,7 @@ void* camera_main(void* arg) {
           }
           rx_have += static_cast<size_t>(r);
           if (rx_have == rx_need) {
-            pending_frame = std::move(rx_frame);
+            if (has_active_cmd) pending_frame = std::move(rx_frame);
             rx_frame.clear();
             rx_need = rx_have = 0;
             break;

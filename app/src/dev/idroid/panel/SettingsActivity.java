@@ -2,7 +2,11 @@
 
 package dev.idroid.panel;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -11,6 +15,7 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -36,6 +41,7 @@ public final class SettingsActivity extends Activity {
 
     private static final int WHITE = 0xFFF5F5F7, GREY = 0xFF8E8E93, GREEN = 0xFF3DDC84, RED = 0xFFFF453A,
             CARD = 0xFF1C1C1E, LINE = 0xFF38383A;
+    private static final int REQ_PERMISSION = 201;
     static final String SITE = "https://idroid.run";
     static final String SOURCE = "https://github.com/" + UpdateCheck.REPO;
 
@@ -45,6 +51,7 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
+    private TextView cameraPermDetail, micPermDetail, notifPermDetail;
     private boolean checking, collecting;
 
     @Override
@@ -91,6 +98,18 @@ public final class SettingsActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (page == Page.MAIN) refreshPermissions();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_PERMISSION && page == Page.MAIN) refreshPermissions();
+    }
+
+    @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("page", page.name());
@@ -125,6 +144,7 @@ public final class SettingsActivity extends Activity {
     private void render() {
         body.removeAllViews();
         updateDetail = logsDetail = null;
+        cameraPermDetail = micPermDetail = notifPermDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -140,6 +160,16 @@ public final class SettingsActivity extends Activity {
         LinearLayout g = group(null);
         updateDetail = row(g, getString(R.string.settings_update), getString(R.string.settings_version, version()), v -> checkUpdate());
         if (checking) updateDetail.setText(R.string.update_checking);
+        g = group(getString(R.string.settings_permissions));
+        cameraPermDetail = row(g, getString(R.string.settings_perm_camera), "",
+                v -> handlePermissionTap(Manifest.permission.CAMERA));
+        micPermDetail = row(g, getString(R.string.settings_perm_mic), "",
+                v -> handlePermissionTap(Manifest.permission.RECORD_AUDIO));
+        if (Build.VERSION.SDK_INT >= 33) {
+            notifPermDetail = row(g, getString(R.string.settings_perm_notifications), "",
+                    v -> handlePermissionTap(Manifest.permission.POST_NOTIFICATIONS));
+        }
+        refreshPermissions();
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -147,6 +177,53 @@ public final class SettingsActivity extends Activity {
         g = group(null);
         row(g, getString(R.string.settings_about), null, v -> go(Page.ABOUT));
         row(g, getString(R.string.settings_licenses), null, v -> go(Page.LICENSES));
+    }
+
+    private void refreshPermissions() {
+        updatePermissionRow(cameraPermDetail, Manifest.permission.CAMERA);
+        updatePermissionRow(micPermDetail, Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT >= 33) {
+            updatePermissionRow(notifPermDetail, Manifest.permission.POST_NOTIFICATIONS);
+        }
+    }
+
+    private void updatePermissionRow(TextView detail, String perm) {
+        if (detail == null) return;
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) {
+            detail.setText(R.string.settings_perm_allowed);
+            detail.setTextColor(GREEN);
+        } else if (needsSystemSettings(perm)) {
+            detail.setText(R.string.settings_perm_denied_settings);
+            detail.setTextColor(RED);
+        } else {
+            detail.setText(R.string.settings_perm_denied);
+            detail.setTextColor(GREY);
+        }
+    }
+
+    private boolean needsSystemSettings(String perm) {
+        SharedPreferences prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE);
+        return prefs.getBoolean(MainActivity.PREF_ASKED_PREFIX + perm, false)
+                && !shouldShowRequestPermissionRationale(perm);
+    }
+
+    private void handlePermissionTap(String perm) {
+        if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED || needsSystemSettings(perm)) {
+            openAppSettings();
+            return;
+        }
+        getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+                .putBoolean(MainActivity.PREF_ASKED_PREFIX + perm, true)
+                .apply();
+        requestPermissions(new String[] { perm }, REQ_PERMISSION);
+    }
+
+    private void openAppSettings() {
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", getPackageName(), null));
+        try {
+            startActivity(intent);
+        } catch (RuntimeException ignored) { }
     }
 
     private void about() {

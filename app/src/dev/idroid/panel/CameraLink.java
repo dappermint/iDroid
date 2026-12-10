@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.Manifest;
+import android.annotation.TargetApi;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
@@ -12,9 +13,12 @@ import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.util.Log;
@@ -27,6 +31,8 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The client end of ikernel's camera bridge (kernel/hostlink.h, PanelLink.PORT + 5):
@@ -53,6 +59,7 @@ final class CameraLink {
     private final Context context;
     private volatile boolean running;
     private volatile HostSocket socket;
+    private volatile Runnable onPermissionNeeded;
 
     private Thread ctrlThread;
     private Thread txThread;
@@ -63,7 +70,14 @@ final class CameraLink {
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private ImageReader imageReader;
+    private boolean desiredActive;
+    private int desiredCameraId = CAMERA_BACK;
+    private int desiredReqW = DEFAULT_WIDTH;
+    private int desiredReqH = DEFAULT_HEIGHT;
+    private boolean opening;
     private int activeCameraId = -1;
+    private int activeReqW;
+    private int activeReqH;
     private int activeWidth;
     private int activeHeight;
     private int openGeneration;
@@ -75,11 +89,33 @@ final class CameraLink {
     private byte[] pendingBuf;
     private byte[] sendBuf;
     private int pendingLen;
+    private HostSocket pendingSocket;
+    private byte[] yRowScratch;
     private byte[] uRowScratch;
     private byte[] vRowScratch;
 
     CameraLink(Context context) {
         this.context = context.getApplicationContext();
+    }
+
+    void setOnPermissionNeeded(Runnable callback) {
+        this.onPermissionNeeded = callback;
+    }
+
+    void onPermissionChanged() {
+        Handler h = camHandler;
+        if (!running || h == null) return;
+        h.post(() -> {
+            if (!running) return;
+            if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                warnedNoPermission = false;
+                if (desiredActive && cameraDevice == null && !opening && socket != null) {
+                    openCameraOnHandler(desiredCameraId, desiredReqW, desiredReqH);
+                }
+            } else {
+                closeCameraOnHandler(false);
+            }
+        });
     }
 
     synchronized void start() {
@@ -101,6 +137,7 @@ final class CameraLink {
         if (s != null) s.close();
         synchronized (frameLock) {
             pendingLen = 0;
+            pendingSocket = null;
             frameLock.notifyAll();
         }
         if (ctrlThread != null) {
@@ -116,10 +153,24 @@ final class CameraLink {
         camHandler = null;
         camThread = null;
         if (h != null) {
-            h.post(() -> {
-                closeCameraOnHandler();
-                if (ht != null) ht.quitSafely();
+            final CountDownLatch closed = new CountDownLatch(1);
+            boolean posted = h.post(() -> {
+                try {
+                    closeCameraOnHandler(true);
+                } finally {
+                    closed.countDown();
+                    if (ht != null) ht.quitSafely();
+                }
             });
+            if (posted && Thread.currentThread() != ht) {
+                try {
+                    closed.await(500, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else if (!posted && ht != null) {
+                ht.quitSafely();
+            }
         } else if (ht != null) {
             ht.quitSafely();
         }
@@ -154,7 +205,7 @@ final class CameraLink {
                     if (h != null) {
                         h.post(() -> {
                             if (finalOp == CMD_STOP) {
-                                closeCameraOnHandler();
+                                closeCameraOnHandler(true);
                             } else if (finalOp == CMD_START || finalOp == CMD_SWITCH) {
                                 openCameraOnHandler(finalCam, finalW, finalH);
                             }
@@ -167,10 +218,11 @@ final class CameraLink {
                 socket = null;
                 synchronized (frameLock) {
                     pendingLen = 0;
+                    pendingSocket = null;
                     frameLock.notifyAll();
                 }
                 Handler h = camHandler;
-                if (h != null) h.post(this::closeCameraOnHandler);
+                if (h != null) h.post(() -> closeCameraOnHandler(true));
             }
             try {
                 Thread.sleep(500);
@@ -184,8 +236,13 @@ final class CameraLink {
         while (running) {
             int len;
             byte[] buf;
+            HostSocket targetSocket;
             synchronized (frameLock) {
-                while (running && (pendingLen == 0 || socket == null)) {
+                while (running && (pendingLen == 0 || pendingSocket == null || pendingSocket != socket)) {
+                    if (pendingSocket != null && pendingSocket != socket) {
+                        pendingLen = 0;
+                        pendingSocket = null;
+                    }
                     try {
                         frameLock.wait(500);
                     } catch (InterruptedException e) {
@@ -196,26 +253,39 @@ final class CameraLink {
                 // Swap pendingBuf into sendBuf so the camera thread can refill without blocking.
                 buf = pendingBuf;
                 len = pendingLen;
+                targetSocket = pendingSocket;
                 pendingBuf = sendBuf;
                 sendBuf = buf;
                 pendingLen = 0;
+                pendingSocket = null;
             }
-            HostSocket s = socket;
-            if (s == null || buf == null || len <= 0) continue;
+            if (targetSocket == null || targetSocket != socket || buf == null || len <= 0) continue;
             try {
-                OutputStream out = s.getOutputStream();
+                OutputStream out = targetSocket.getOutputStream();
                 out.write(buf, 0, len);
                 out.flush();
             } catch (IOException e) {
-                s.close();
+                targetSocket.close();
             }
         }
     }
 
-    private void closeCameraOnHandler() {
+    private void closeCameraOnHandler(boolean clearDesired) {
         ++openGeneration;
+        opening = false;
         activeCameraId = -1;
+        activeReqW = 0;
+        activeReqH = 0;
+        activeWidth = 0;
+        activeHeight = 0;
+        if (clearDesired) desiredActive = false;
+        synchronized (frameLock) {
+            pendingLen = 0;
+            pendingSocket = null;
+            frameLock.notifyAll();
+        }
         if (captureSession != null) {
+            try { captureSession.stopRepeating(); } catch (Exception ignored) { }
             try { captureSession.close(); } catch (Exception ignored) { }
             captureSession = null;
         }
@@ -224,6 +294,7 @@ final class CameraLink {
             cameraDevice = null;
         }
         if (imageReader != null) {
+            try { imageReader.setOnImageAvailableListener(null, null); } catch (Exception ignored) { }
             try { imageReader.close(); } catch (Exception ignored) { }
             imageReader = null;
         }
@@ -231,17 +302,24 @@ final class CameraLink {
 
     private void openCameraOnHandler(int camId, int reqW, int reqH) {
         if (!running) return;
+        desiredActive = true;
+        desiredCameraId = camId;
+        desiredReqW = reqW;
+        desiredReqH = reqH;
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             if (!warnedNoPermission) {
                 warnedNoPermission = true;
                 Log.w(TAG, "CAMERA permission not granted; camera bridge idle");
+                Runnable cb = onPermissionNeeded;
+                if (cb != null) cb.run();
             }
-            closeCameraOnHandler();
+            closeCameraOnHandler(false);
             return;
         }
         warnedNoPermission = false;
-        if (cameraDevice != null && activeCameraId == camId && activeWidth == reqW && activeHeight == reqH) return;
-        closeCameraOnHandler();
+        if ((cameraDevice != null || opening)
+                && activeCameraId == camId && activeReqW == reqW && activeReqH == reqH) return;
+        closeCameraOnHandler(false);
 
         CameraManager cm = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
         if (cm == null) return;
@@ -258,9 +336,14 @@ final class CameraLink {
             Size chosen = chooseSize(chars, reqW, reqH);
             if (chosen == null) return;
             final Range<Integer> fpsRange = chooseFpsRange(chars, 30);
+            final Integer afMode = chooseAfMode(chars);
+            final boolean aeOn = supportsAeOn(chars);
             activeCameraId = camId;
+            activeReqW = reqW;
+            activeReqH = reqH;
             activeWidth = chosen.getWidth();
             activeHeight = chosen.getHeight();
+            opening = true;
             final int gen = openGeneration;
 
             imageReader = ImageReader.newInstance(activeWidth, activeHeight, ImageFormat.YUV_420_888, 3);
@@ -273,75 +356,102 @@ final class CameraLink {
                         device.close();
                         return;
                     }
+                    opening = false;
                     cameraDevice = device;
-                    startSessionOnHandler(device, fpsRange, gen);
+                    startSessionOnHandler(device, fpsRange, afMode, aeOn, gen);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice device) {
-                    if (gen == openGeneration) closeCameraOnHandler();
+                    if (gen == openGeneration) closeCameraOnHandler(false);
                     else device.close();
                 }
 
                 @Override
                 public void onError(CameraDevice device, int error) {
                     Log.w(TAG, "camera error " + error + " for id " + androidCamId);
-                    if (gen == openGeneration) closeCameraOnHandler();
+                    if (gen == openGeneration) closeCameraOnHandler(false);
                     else device.close();
                 }
             }, camHandler);
         } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
             Log.w(TAG, "cannot open camera " + androidCamId, e);
-            closeCameraOnHandler();
+            closeCameraOnHandler(false);
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private void startSessionOnHandler(CameraDevice device, Range<Integer> fpsRange, int gen) {
+    private void startSessionOnHandler(CameraDevice device, Range<Integer> fpsRange,
+            Integer afMode, boolean aeOn, int gen) {
         if (imageReader == null || gen != openGeneration) return;
         try {
             final CaptureRequest.Builder req = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             req.addTarget(imageReader.getSurface());
-            req.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO);
-            req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            if (afMode != null) req.set(CaptureRequest.CONTROL_AF_MODE, afMode);
+            if (aeOn) req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             if (fpsRange != null) req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
 
-            device.createCaptureSession(Collections.singletonList(imageReader.getSurface()),
-                    new CameraCaptureSession.StateCallback() {
-                        @Override
-                        public void onConfigured(CameraCaptureSession session) {
-                            if (!running || gen != openGeneration || cameraDevice != device) {
-                                session.close();
-                                return;
-                            }
-                            captureSession = session;
-                            try {
-                                session.setRepeatingRequest(req.build(), null, camHandler);
-                                Log.i(TAG, "streaming camera " + activeCameraId + " ("
-                                        + activeWidth + "x" + activeHeight + ")");
-                            } catch (CameraAccessException | IllegalStateException e) {
-                                Log.w(TAG, "cannot start repeating request", e);
-                                closeCameraOnHandler();
-                            }
-                        }
+            CameraCaptureSession.StateCallback cb = new CameraCaptureSession.StateCallback() {
+                @Override
+                public void onConfigured(CameraCaptureSession session) {
+                    if (!running || gen != openGeneration || cameraDevice != device) {
+                        session.close();
+                        return;
+                    }
+                    captureSession = session;
+                    try {
+                        session.setRepeatingRequest(req.build(), null, camHandler);
+                        Log.i(TAG, "streaming camera " + activeCameraId + " ("
+                                + activeWidth + "x" + activeHeight + ")");
+                    } catch (CameraAccessException | IllegalStateException e) {
+                        Log.w(TAG, "cannot start repeating request", e);
+                        closeCameraOnHandler(false);
+                    }
+                }
 
-                        @Override
-                        public void onConfigureFailed(CameraCaptureSession session) {
-                            Log.w(TAG, "camera capture session configure failed");
-                            if (gen == openGeneration) closeCameraOnHandler();
-                        }
-                    }, camHandler);
+                @Override
+                public void onConfigureFailed(CameraCaptureSession session) {
+                    Log.w(TAG, "camera capture session configure failed");
+                    if (gen == openGeneration) closeCameraOnHandler(false);
+                }
+            };
+            if (Build.VERSION.SDK_INT >= 28) {
+                createSessionApi28(device, cb);
+            } else {
+                createSessionLegacy(device, cb);
+            }
         } catch (CameraAccessException | IllegalStateException e) {
             Log.w(TAG, "cannot create capture session", e);
-            closeCameraOnHandler();
+            closeCameraOnHandler(false);
         }
+    }
+
+    @TargetApi(28)
+    private void createSessionApi28(CameraDevice device, CameraCaptureSession.StateCallback cb)
+            throws CameraAccessException {
+        OutputConfiguration out = new OutputConfiguration(imageReader.getSurface());
+        SessionConfiguration cfg = new SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                Collections.singletonList(out),
+                command -> {
+                    Handler h = camHandler;
+                    if (h != null) h.post(command);
+                },
+                cb);
+        device.createCaptureSession(cfg);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void createSessionLegacy(CameraDevice device, CameraCaptureSession.StateCallback cb)
+            throws CameraAccessException {
+        device.createCaptureSession(Collections.singletonList(imageReader.getSurface()), cb, camHandler);
     }
 
     private void onFrameAvailable(ImageReader reader, int gen) {
         Image image = null;
         try {
             image = reader.acquireLatestImage();
-            if (image == null || !running || gen != openGeneration || socket == null) return;
+            HostSocket s = socket;
+            if (image == null || !running || gen != openGeneration || s == null) return;
             int w = image.getWidth();
             int h = image.getHeight();
             if ((w & 1) != 0 || (h & 1) != 0 || w <= 0 || h <= 0) return;
@@ -363,10 +473,12 @@ final class CameraLink {
             if (!yuv420888ToNv12(image, fillBuf, HEADER_BYTES, w, h)) return;
 
             synchronized (frameLock) {
+                if (!running || s != socket) return;
                 byte[] swap = pendingBuf;
                 pendingBuf = fillBuf;
                 fillBuf = swap;
                 pendingLen = totalSize;
+                pendingSocket = s;
                 frameLock.notifyAll();
             }
         } catch (IllegalStateException ignored) {
@@ -383,29 +495,36 @@ final class CameraLink {
     private boolean yuv420888ToNv12(Image image, byte[] dst, int dstOff, int w, int h) {
         Image.Plane[] planes = image.getPlanes();
         if (planes == null || planes.length < 3) return false;
+        int ySize = w * h;
+        if (dst.length < dstOff + ySize + (ySize >>> 1)) return false;
 
         // Plane 0: Y
         ByteBuffer yBuf = planes[0].getBuffer();
         int yRowStride = planes[0].getRowStride();
         int yPixelStride = planes[0].getPixelStride();
-        int yCap = yBuf.capacity();
-        if (yPixelStride == 1) {
+        int yLim = yBuf.limit();
+        if (yPixelStride <= 0 || yRowStride <= 0) return false;
+        if (yPixelStride == 1 && yRowStride == w) {
+            if (ySize > yLim) return false;
+            yBuf.position(0);
+            yBuf.get(dst, dstOff, ySize);
+        } else if (yPixelStride == 1) {
             for (int r = 0; r < h; ++r) {
                 int srcPos = r * yRowStride;
-                if (srcPos + w > yCap) return false;
+                if (srcPos + w > yLim) return false;
                 yBuf.position(srcPos);
                 yBuf.get(dst, dstOff + r * w, w);
             }
         } else {
             int yNeed = (w - 1) * yPixelStride + 1;
-            if (uRowScratch == null || uRowScratch.length < yNeed) uRowScratch = new byte[yNeed];
+            if (yRowScratch == null || yRowScratch.length < yNeed) yRowScratch = new byte[yNeed];
             for (int r = 0; r < h; ++r) {
                 int srcPos = r * yRowStride;
-                if (srcPos + yNeed > yCap) return false;
+                if (srcPos + yNeed > yLim) return false;
                 yBuf.position(srcPos);
-                yBuf.get(uRowScratch, 0, yNeed);
+                yBuf.get(yRowScratch, 0, yNeed);
                 int outRow = dstOff + r * w;
-                for (int c = 0; c < w; ++c) dst[outRow + c] = uRowScratch[c * yPixelStride];
+                for (int c = 0; c < w; ++c) dst[outRow + c] = yRowScratch[c * yPixelStride];
             }
         }
 
@@ -416,20 +535,21 @@ final class CameraLink {
         int uPixelStride = planes[1].getPixelStride();
         int vRowStride = planes[2].getRowStride();
         int vPixelStride = planes[2].getPixelStride();
+        if (uPixelStride <= 0 || vPixelStride <= 0 || uRowStride <= 0 || vRowStride <= 0) return false;
         int uvW = w >>> 1;
         int uvH = h >>> 1;
         int uNeed = (uvW - 1) * uPixelStride + 1;
         int vNeed = (uvW - 1) * vPixelStride + 1;
         if (uRowScratch == null || uRowScratch.length < uNeed) uRowScratch = new byte[uNeed];
         if (vRowScratch == null || vRowScratch.length < vNeed) vRowScratch = new byte[vNeed];
-        int uCap = uBuf.capacity();
-        int vCap = vBuf.capacity();
-        int uvOutOff = dstOff + w * h;
+        int uLim = uBuf.limit();
+        int vLim = vBuf.limit();
+        int uvOutOff = dstOff + ySize;
 
         for (int r = 0; r < uvH; ++r) {
             int uPos = r * uRowStride;
             int vPos = r * vRowStride;
-            if (uPos + uNeed > uCap || vPos + vNeed > vCap) return false;
+            if (uPos + uNeed > uLim || vPos + vNeed > vLim) return false;
             uBuf.position(uPos);
             uBuf.get(uRowScratch, 0, uNeed);
             vBuf.position(vPos);
@@ -441,6 +561,26 @@ final class CameraLink {
             }
         }
         return true;
+    }
+
+    private static Integer chooseAfMode(CameraCharacteristics chars) {
+        int[] modes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
+        if (modes == null) return null;
+        boolean hasPicture = false;
+        for (int m : modes) {
+            if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) return m;
+            if (m == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) hasPicture = true;
+        }
+        return hasPicture ? CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE : null;
+    }
+
+    private static boolean supportsAeOn(CameraCharacteristics chars) {
+        int[] modes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
+        if (modes == null) return false;
+        for (int m : modes) {
+            if (m == CaptureRequest.CONTROL_AE_MODE_ON) return true;
+        }
+        return false;
     }
 
     private static String findCameraId(CameraManager cm, int wantFacing) {

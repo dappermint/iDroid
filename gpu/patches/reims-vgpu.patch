@@ -27,13 +27,22 @@ index f19dfe6164a233336374db500af2290f4e9fab7e..e5725f9fa89db1de0f1b416199893d84
  tikv-jemallocator.workspace = true
  
 diff --git i/crates/reims-vgpu-c/include/reims_vgpu.h w/crates/reims-vgpu-c/include/reims_vgpu.h
-index 03da47ffe85780149cbc3eede656cad1b8dfbb76..014e156e3c563899407505e82f047007af124eab 100644
+index 03da47ffe85780149cbc3eede656cad1b8dfbb76..72f310fa762f4ac3e68c54757a44a8992f13a979 100644
 --- i/crates/reims-vgpu-c/include/reims_vgpu.h
 +++ w/crates/reims-vgpu-c/include/reims_vgpu.h
-@@ -750,6 +750,38 @@ extern "C" {
+@@ -750,6 +750,47 @@ extern "C" {
  // library does not define. Any thread, inside any callback.
  const char *rvg_status_message(RvgStatus status);
  
++// On Android and Linux, registers `[host_address, host_address + length)` as backed by the
++// native dma-buf `fd` so Vulkan imports it zero-copy without `/dev/udmabuf`. Duplicates `fd`
++// internally (`F_DUPFD_CLOEXEC`); returns `false` on unsupported OSes or invalid arguments.
++bool rvg_android_register_dma_buf(void *host_address, uint64_t length, int32_t fd);
++
++// Unregisters a previously registered dma-buf mapping at `[host_address, host_address + length)`
++// and releases the library's duplicated file descriptor.
++void rvg_android_unregister_dma_buf(void *host_address, uint64_t length);
++
 +// On Android, gives the library the window the device's display is drawn into: `a_native_window`,
 +// an ANativeWindow* (android/native_window.h: an AImageReader's, whose images then reach the host
 +// as AHardwareBuffers, or a Surface's), or NULL for none. Android has no window system the library
@@ -114,6 +123,52 @@ index 6e47efcc15a42875581b7e0e21708b2f4ecc3412..bfdd0480a9fa48509de238b6cf0cbbaa
      all(target_os = "macos", target_arch = "aarch64")
  ))]
  #[global_allocator]
+diff --git i/crates/reims-vgpu-c/src/memory.rs w/crates/reims-vgpu-c/src/memory.rs
+index dd541ff1b3ed722697a2cacc3e16eaa30d1e43d5..2118f7916c02ffe66a5e2990deea07b2b264b2c2 100644
+--- i/crates/reims-vgpu-c/src/memory.rs
++++ w/crates/reims-vgpu-c/src/memory.rs
+@@ -308,3 +308,41 @@ fn duplicate(fd: i32) -> std::io::Result<HostFile> {
+     // SAFETY: `new` is a descriptor this call opened, owned by nothing else.
+     Ok(unsafe { HostFile::from_raw_fd(new) })
+ }
++
++/// On Android and Linux, registers `[host_address, host_address + length)` as backed by the
++/// native dma-buf `fd` so Vulkan imports it zero-copy without `/dev/udmabuf`. Duplicates `fd`
++/// internally (`F_DUPFD_CLOEXEC`); returns `false` on unsupported OSes or invalid arguments.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_register_dma_buf(
++    host_address: *mut c_void,
++    length: u64,
++    fd: i32,
++) -> bool {
++    crate::ffi::export(|| {
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        {
++            reims_vgpu_vulkan::os::register_dma_buf(host_address as usize as u64, length, fd)
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        {
++            let _ = (host_address, length, fd);
++            false
++        }
++    })
++}
++
++/// Unregisters a previously registered dma-buf mapping at `[host_address, host_address + length)`
++/// and releases the library's duplicated file descriptor.
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_unregister_dma_buf(host_address: *mut c_void, length: u64) {
++    crate::ffi::export(|| {
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        {
++            let _ = reims_vgpu_vulkan::os::unregister_dma_buf(host_address as usize as u64, length);
++        }
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        {
++            let _ = (host_address, length);
++        }
++    })
++}
 diff --git i/crates/reims-vgpu-c/src/window.rs w/crates/reims-vgpu-c/src/window.rs
 index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc77b6e0a7 100644
 --- i/crates/reims-vgpu-c/src/window.rs
@@ -1210,7 +1265,7 @@ index fbb9df4f159d37a9514e3e35edf9d87b59b7294c..8b194a8c2daf9e6ae294df662df09865
  pub mod os;
  pub mod pacing;
 diff --git i/crates/reims-vgpu-vulkan/src/os.rs w/crates/reims-vgpu-vulkan/src/os.rs
-index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6bad45e5cb 100644
+index 2377a576dae11010a55e3ada9306aa79acab8304..625c777230dc348d7642043eb2a69f772f7be7bf 100644
 --- i/crates/reims-vgpu-vulkan/src/os.rs
 +++ w/crates/reims-vgpu-vulkan/src/os.rs
 @@ -25,11 +25,11 @@ pub(crate) mod compile_helper;
@@ -1261,7 +1316,7 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
  pub(crate) use host_os::{FreshImports, imports_need_files, several_dma_bufs_refused};
  pub use host_os::{
      GuestMemoryLease, OsClock, OsThreads, OsVm, default_driver_sizes, default_registry_id,
-@@ -87,7 +87,7 @@ pub use host_os::{
+@@ -87,10 +87,10 @@ pub use host_os::{
  /// Dma-bufs of host memory lent to a device outside the runtime, and that memory mapped from its
  /// files for one that pins a pointer's pages, held so while it does, on Linux
  /// (`os/linux/device_lend.rs`).
@@ -1269,14 +1324,19 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
 +#[cfg(any(target_os = "linux", target_os = "android"))]
  pub use host_os::{
      LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
-     mappings_held,
+-    mappings_held,
++    mappings_held, register_dma_buf, unregister_dma_buf,
+ };
+ #[cfg(test)]
+ pub(crate) use host_os::{PAGE, mapped, writable};
 @@ -98,12 +98,12 @@ pub(crate) use host_os::{PAGE, mapped, writable};
  /// takes, as the rt platform asks before it hands rt their pointer, and dma-bufs of a range's
  /// pages cut for rt to bind behind one buffer where one dma-buf does not hold them, on Linux
  /// (`os/linux/device_lend.rs`).
 -#[cfg(target_os = "linux")]
+-pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
 +#[cfg(any(target_os = "linux", target_os = "android"))]
- pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
++pub(crate) use host_os::{dma_bufs_of_host, is_registered_dma_buf, through_dma_bufs};
  /// The settings, from the rt platform's device as it is made and at rt's first refusal of a
  /// view's one dma-buf, of views mapped from their files for the imports of their pages, on Linux
  /// (`os/linux/import.rs`).
@@ -1368,7 +1428,7 @@ index c4fd9f4f8ab4440f27d0b11a7b63e218788dc10f..f3f802315ac6e25858c9d5d211b670d9
          let name = c"rvg-files-test";
          // SAFETY: a NUL-terminated name; the descriptor is owned from here on.
 diff --git i/crates/reims-vgpu-vulkan/src/os/linux.rs w/crates/reims-vgpu-vulkan/src/os/linux.rs
-index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682201a9c7e 100644
+index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..b00af6a74c255447b7e535f7d386dba9d80ebe75 100644
 --- i/crates/reims-vgpu-vulkan/src/os/linux.rs
 +++ w/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -2,9 +2,9 @@
@@ -1384,7 +1444,17 @@ index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682
  
  mod budget;
  mod clock;
-@@ -45,12 +45,20 @@ pub(crate) use vm::tests::{PAGE, mapped, writable};
+@@ -26,7 +26,8 @@ pub use device_lend::{
+     LendRefusal, LentDmaBuf, MappingsHeld, dma_buf_of_host, hold_mappings, map_for_pointer,
+     mappings_held,
+ };
+-pub(crate) use device_lend::{dma_bufs_of_host, through_dma_bufs};
++pub(crate) use device_lend::{dma_bufs_of_host, is_registered_dma_buf, through_dma_bufs};
++pub use dma_buf::{register_dma_buf, unregister_dma_buf};
+ #[cfg(target_env = "gnu")]
+ pub use heap_trim::make_ended;
+ #[cfg(test)]
+@@ -45,12 +46,20 @@ pub(crate) use vm::tests::{PAGE, mapped, writable};
  /// The instance's surface extensions a display's window may present over, besides
  /// `VK_KHR_surface`, each asked for where the loader lists it (`crate::os`'s `wsi`): Wayland's,
  /// XCB's and Xlib's, so a window opens over whichever the window library picks.
@@ -1405,6 +1475,180 @@ index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682
  /// The clocks.
  pub type OsClock = LinuxClock;
  /// The threads.
+diff --git i/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs w/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+index 2a56f8f94778ed5406a8b5664a607dc548cdf056..e30e696b5eb2f7cf19f94d267fe94952949f8caa 100644
+--- i/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
++++ w/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+@@ -65,6 +65,12 @@ pub fn dma_buf_of_host(
+     ranges: &[(u64, u64)],
+ ) -> Result<LentDmaBuf, LendRefusal> {
+     let first = first.as_ptr().addr().to_u64();
++    if let Some(registered) = dma_buf::lookup_registered(first, length, ranges) {
++        return match registered {
++            Ok((fd, size, offsets)) => Ok(LentDmaBuf { fd, size, offsets }),
++            Err(why) => Err(LendRefusal::Refused(why.to_owned())),
++        };
++    }
+     let (pages, offsets) = pages_of(first, length, vm::page_size(), ranges)
+         .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
+     let size = pages.iter().map(|&(_, length)| length).sum();
+@@ -74,6 +80,12 @@ pub fn dma_buf_of_host(
+     }
+ }
+ 
++/// Whether `[first, first + length)` lies completely within a host-registered native dma-buf
++/// (e.g. an Android `/dev/dma_heap/system` allocation registered via `rvg_android_register_dma_buf`).
++pub(crate) fn is_registered_dma_buf(first: NonNull<u8>, length: u64) -> bool {
++    dma_buf::is_registered(first.as_ptr().addr().to_u64(), length)
++}
++
+ /// Dma-bufs of the whole pages of the `length` bytes from `first`, memory the library mapped from
+ /// files or the host registered, in their order, for a device that binds several dma-bufs behind
+ /// one buffer, as rt's `import_dma_bufs` does, where one dma-buf does not hold them
+diff --git i/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs w/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+index 1bf3040d64db1fd0377e32a77f48d631e93d5beb..7692dcfc9e8bcc818dc9bdeac1aef3142a73635e 100644
+--- i/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
++++ w/crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs
+@@ -66,11 +66,13 @@
+ //! which QEMU's `seal=on`, its default, sets, and [`super::vm::memfd`] sets on the library's own),
+ //! at page offsets. The device node is the `kvm` group's on Ubuntu.
+ 
++use std::collections::BTreeMap;
+ use std::fmt;
+ use std::io;
+ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
++use std::sync::atomic::{AtomicUsize, Ordering};
+ #[cfg(test)]
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::AtomicU64;
+ use std::sync::{Arc, OnceLock};
+ 
+ use crate::core::num::ToU64 as _;
+@@ -282,6 +284,124 @@ pub(super) fn opens() -> bool {
+     device().is_ok()
+ }
+ 
++/// A host-allocated dma-buf (e.g. Android `/dev/dma_heap/system` mapped into the device region by
++/// `gpu-host`) registered for zero-copy Vulkan import without `/dev/udmabuf`.
++struct RegisteredDmaBuf {
++    length: u64,
++    fd: OwnedFd,
++}
++
++/// Fast-path count of live registered host dma-bufs so non-Android/empty paths skip locking.
++static REGISTERED_COUNT: AtomicUsize = AtomicUsize::new(0);
++
++/// Live registered host dma-bufs keyed by their host start address.
++static REGISTERED: Mutex<BTreeMap<u64, RegisteredDmaBuf>> = Mutex::new(BTreeMap::new());
++
++/// Registers `[host_address, host_address + length)` as backed by the dma-buf `raw_fd`, keeping a
++/// private `F_DUPFD_CLOEXEC` duplicate until [`unregister_dma_buf`] removes it.
++pub fn register_dma_buf(host_address: u64, length: u64, raw_fd: libc::c_int) -> bool {
++    if host_address == 0
++        || length == 0
++        || raw_fd < 0
++        || host_address.checked_add(length).is_none()
++    {
++        return false;
++    }
++    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` only duplicates `raw_fd`; an invalid fd returns -1.
++    let dup = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
++    if dup < 0 {
++        return false;
++    }
++    // SAFETY: `dup` is a freshly created fd owned exclusively by this registry entry.
++    let fd = unsafe { OwnedFd::from_raw_fd(dup) };
++    let replaced = {
++        let mut map = REGISTERED.lock();
++        let prev = map.insert(host_address, RegisteredDmaBuf { length, fd });
++        REGISTERED_COUNT.store(map.len(), Ordering::Release);
++        prev
++    };
++    drop(replaced);
++    true
++}
++
++/// Unregisters a previously registered dma-buf at `host_address` (matching `length` when non-zero),
++/// closing the registry's duplicated fd.
++pub fn unregister_dma_buf(host_address: u64, length: u64) -> bool {
++    if REGISTERED_COUNT.load(Ordering::Acquire) == 0 {
++        return false;
++    }
++    let removed = {
++        let mut map = REGISTERED.lock();
++        let matches = map
++            .get(&host_address)
++            .is_some_and(|entry| length == 0 || entry.length == length);
++        if !matches {
++            return false;
++        }
++        let prev = map.remove(&host_address);
++        REGISTERED_COUNT.store(map.len(), Ordering::Release);
++        prev
++    };
++    drop(removed);
++    true
++}
++
++/// Whether `[first, first + length)` lies completely inside one registered host dma-buf.
++pub(crate) fn is_registered(first: u64, length: u64) -> bool {
++    if REGISTERED_COUNT.load(Ordering::Acquire) == 0 || length == 0 {
++        return false;
++    }
++    let Some(end) = first.checked_add(length) else {
++        return false;
++    };
++    let map = REGISTERED.lock();
++    let Some((&base, entry)) = map.range(..=first).next_back() else {
++        return false;
++    };
++    end <= base.saturating_add(entry.length)
++}
++
++/// Looks up a registered host dma-buf covering `[first, first + length)` and computes the byte
++/// offset of each range in `ranges` within that dma-buf, returning a freshly duplicated fd.
++pub(crate) fn lookup_registered(
++    first: u64,
++    length: u64,
++    ranges: &[(u64, u64)],
++) -> Option<Result<(OwnedFd, u64, Vec<u64>), &'static str>> {
++    if REGISTERED_COUNT.load(Ordering::Acquire) == 0 || length == 0 {
++        return None;
++    }
++    let end = first.checked_add(length)?;
++    let map = REGISTERED.lock();
++    let (&base, entry) = map.range(..=first).next_back()?;
++    if end > base.saturating_add(entry.length) {
++        return None;
++    }
++    let mut offsets = Vec::with_capacity(ranges.len());
++    let mut after = 0u64;
++    for &(at, bytes) in ranges {
++        let Some(range_end) = at.checked_add(bytes) else {
++            return Some(Err("a range past the lent bytes"));
++        };
++        if bytes == 0 {
++            return Some(Err("an empty range"));
++        }
++        if at < after {
++            return Some(Err("ranges out of order or overlapping"));
++        }
++        if range_end > length {
++            return Some(Err("a range past the lent bytes"));
++        }
++        after = range_end;
++        offsets.push((first - base) + at);
++    }
++    let dup = match entry.fd.try_clone() {
++        Ok(fd) => fd,
++        Err(_) => return Some(Err("could not duplicate registered dma-buf fd")),
++    };
++    Some(Ok((dup, entry.length, offsets)))
++}
++
+ /// A run of file pages: `length` bytes of `file` from `offset`.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ struct Run<F> {
 diff --git i/crates/reims-vgpu-vulkan/src/os/linux/threads.rs w/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc5be2c27e 100644
 --- i/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
@@ -1484,10 +1728,18 @@ index 6dbb93fa432764d0c7aea6b50d53ae68d58c89dd..cf7f137f8c86cc30c915bec3c1fa6074
  }
  
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform.rs w/crates/reims-vgpu-vulkan/src/rt_platform.rs
-index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c4ea9d517 100644
+index abf4d60f458caf63e727853331bf8da7fa6af9a9..e60d37d1d507eaee4294b477695f1a4766759e54 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform.rs
-@@ -96,7 +96,7 @@ use crate::core::sync::Mutex;
+@@ -50,6 +50,7 @@ pub mod d3d11_surface;
+ pub mod descriptor;
+ pub mod device;
+ pub mod diag;
++pub mod dma_watch;
+ pub mod event;
+ pub mod export;
+ pub mod fault;
+@@ -96,7 +97,7 @@ use crate::core::sync::Mutex;
  use crate::os::{OsClock, OsThreads, OsVm};
  
  pub use blit::RtBlitEncoder;
@@ -1510,19 +1762,88 @@ index 2de4fdfc97f7954f6793a17ca8a344af870c9a1a..f1e7818e238677db1db8717764844617
              }
              BlitCmd::SynchronizeResource {
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs w/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04b78ede3d 100644
+index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..1ad0fe106735f2f6033cb1512eedaf0d0289c159 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -1744,7 +1744,7 @@ pub(super) fn import_pages(
+@@ -511,6 +511,8 @@ pub struct RtBuffer {
+     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it
+     /// syncs; `None` for any other.
+     copied: Option<Arc<super::copied::Copied>>,
++    /// The zero-copy tracked dma-buf it lies over (`super::dma_watch`), if any.
++    dma_watch: Option<Arc<super::dma_watch::TrackedDmaBuf>>,
+     /// The guest's object id for it, which its release's entry in the device's history names
+     /// (`super::fault`).
+     named: super::fault::Named,
+@@ -672,6 +674,11 @@ impl RtBuffer {
+     pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
+         self.copied.as_ref()
+     }
++
++    /// The zero-copy tracked dma-buf it lies over, if any (`super::dma_watch`).
++    pub(super) fn dma_watch(&self) -> Option<&Arc<super::dma_watch::TrackedDmaBuf>> {
++        self.dma_watch.as_ref()
++    }
+ }
+ 
+ /// The longest a deferred buffer's memory took to make, in nanoseconds
+@@ -1198,6 +1205,7 @@ fn deferred_as(
+         deallocator: None,
+         exported: OnceLock::new(),
+         copied: None,
++        dma_watch: None,
+     }))
+ }
+ 
+@@ -1340,6 +1348,7 @@ pub(super) fn buffer_of(
+     (in_heap, copied): (bool, Option<Arc<super::copied::Copied>>),
+     deallocator: Option<Slot>,
+ ) -> RtObj<RtBuffer> {
++    let dma_watch = super::dma_watch::of(rt.block());
+     RtObj::new(RtBuffer {
+         named: super::fault::Named::default(),
+         rt: OnceLock::from(rt),
+@@ -1351,6 +1360,7 @@ pub(super) fn buffer_of(
+         deallocator,
+         exported: OnceLock::new(),
+         copied,
++        dma_watch,
+     })
+ }
+ 
+@@ -1373,6 +1383,7 @@ pub(super) fn with_export(
+         deallocator: None,
+         exported: OnceLock::from(exported),
+         copied: None,
++        dma_watch: None,
+     })
+ }
+ 
+@@ -1623,8 +1634,9 @@ fn no_copy(
+             }
+         }
+     };
+-    // A copy just made is the buffer's to hold from here (`super::copied::Fresh`).
++    // A copy or tracked dma-buf just made is the buffer's to hold from here.
+     let _fresh = super::copied::Fresh(block.id);
++    let _fresh_dma = super::dma_watch::Fresh(block.id);
+     let copy = copy.map(|(block, offset)| (block.id, offset));
+     // In place in a known block whose writes are not dropped.
+     let in_place = o.read_only && !super::copied::drops(block.id);
+@@ -1744,8 +1756,12 @@ pub(super) fn import_pages(
      // Held from before the pages' mappings are asked about, so no fold maps them through dma-bufs
      // before rt takes their pointer, nor while rt holds it.
      let held = Held::of(at, len);
 -    #[cfg(target_os = "linux")]
 +    #[cfg(any(target_os = "linux", target_os = "android"))]
      {
++        if crate::os::is_registered_dma_buf(at, len) {
++            let made = by_registered_dma_buf(device, sel, codes, (at, len), &then)?;
++            return Some(made_import(sel, codes, made, first - start, &noted));
++        }
          if crate::os::through_dma_bufs(at, len) {
              let made = unpinnable(device, sel, codes, (at, len), &then, held)?;
-@@ -1778,17 +1778,17 @@ fn made_import(
+             return Some(made_import(sel, codes, made, first - start, &noted));
+@@ -1778,17 +1794,17 @@ fn made_import(
  #[derive(Debug)]
  struct Held {
      /// The hold of the pages' mappings, until it drops.
@@ -1543,7 +1864,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
              _mappings: crate::os::hold_mappings(at, len),
          }
      }
-@@ -1842,7 +1842,7 @@ fn by_pointer(
+@@ -1842,7 +1858,7 @@ fn by_pointer(
  /// `map_for_pointer`), `held` until rt frees that import; where they cannot be, or rt refuses
  /// that, as a copy ([`refused`]). `None` where the pages are refused, counted: their pointer is
  /// never handed to rt while a page of them lies in a dma-buf's mapping.
@@ -1552,7 +1873,16 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn unpinnable(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -1912,21 +1912,21 @@ fn unpinnable(
+@@ -1852,7 +1868,7 @@ fn unpinnable(
+     held: Held,
+ ) -> Option<(rt::Block, u64)> {
+     let kind = codes.made;
+-    let no = match dma_buf(device, sel, (at, len), released_into(codes, then)) {
++    let no = match dma_buf(device, sel, (at, len), released_into(codes, then), false) {
+         Ok(made) => {
+             dma_buf_made(sel, kind, len, &UNPINNABLE);
+             return Some(made);
+@@ -1912,21 +1928,21 @@ fn unpinnable(
  
  /// Why the pages of a view mapped through dma-bufs go to rt as a dma-buf, which the process's
  /// first such import logs ([`dma_buf_made`]).
@@ -1577,7 +1907,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  static FROM_FILES_SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
  
  /// What an import's release runs, once: taken from its slot, which the release of an import
-@@ -1964,11 +1964,11 @@ fn released(
+@@ -1964,11 +1980,11 @@ fn released(
  
  /// [`released`] for a dma-buf's import, given the host's mappings it forgets its block from and
  /// the slot its block's number goes into once it is made.
@@ -1591,7 +1921,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn released_into(codes: crate::answer::MadeCodes, then: &Then) -> Released {
      let then = Arc::clone(then);
      Box::new(move |mapped, id| released(codes, &then, Some((mapped, id)), LivePath::DmaBuf))
-@@ -1981,7 +1981,7 @@ enum LivePath {
+@@ -1981,7 +1997,7 @@ enum LivePath {
      Pointer,
      /// As dma-bufs of the files behind them (rt's `import_dma_buf`, `import_dma_bufs`).
      #[cfg_attr(
@@ -1600,7 +1930,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
          expect(dead_code, reason = "dma-buf imports are made on Linux alone")
      )]
      DmaBuf,
-@@ -2027,7 +2027,7 @@ pub fn live_imports() -> [u64; 3] {
+@@ -2027,7 +2043,7 @@ pub fn live_imports() -> [u64; 3] {
  /// ([`dma_bufs`]). Where none of those is imported, with no file behind them, or where rt refuses
  /// the dma-buf, as a copy ([`refused`]). `None` where the pages are
  /// refused, counted: as rt's last refusal of them.
@@ -1609,7 +1939,64 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn by_dma_buf(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -2061,7 +2061,7 @@ fn by_dma_buf(
+@@ -2040,7 +2056,7 @@ fn by_dma_buf(
+     if matches!(error, rt::Error::Quiesced) {
+         return import_refused(sel, kind, len, error);
+     }
+-    match dma_buf(device, sel, (at, len), released_into(codes, then)) {
++    match dma_buf(device, sel, (at, len), released_into(codes, then), false) {
+         Ok(made) => {
+             dma_buf_made(sel, kind, len, error);
+             Some(made)
+@@ -2058,10 +2074,55 @@ fn by_dma_buf(
+     }
+ }
+ 
++/// Imports host pages backed by a native registered dma-buf (Android `/dev/dma_heap/system`
++/// allocated by `gpu-host` and registered via `rvg_android_register_dma_buf`) directly into
++/// Vulkan without attempting `VK_EXT_external_memory_host` or touching `/dev/udmabuf`.
++/// Falls back cleanly to [`refused`] (`Copied`) if the driver refuses the dma-buf import.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn by_registered_dma_buf(
++    device: &RtObj<RtDevice>,
++    sel: &'static str,
++    codes: crate::answer::MadeCodes,
++    (at, len): (NonNull<u8>, u64),
++    then: &Then,
++) -> Option<(rt::Block, u64)> {
++    let kind = codes.made;
++    let track_over = cfg!(target_os = "android");
++    match dma_buf(
++        device,
++        sel,
++        (at, len),
++        released_into(codes, then),
++        track_over,
++    ) {
++        Ok(made) => {
++            dma_buf_made(sel, kind, len, &"registered host dma-buf");
++            Some(made)
++        }
++        Err(DmaBufNo::Rt(error @ rt::Error::Quiesced)) => import_refused(sel, kind, len, &error),
++        Err(no) => {
++            static REG_FAIL_LOGGED: AtomicBool = AtomicBool::new(false);
++            if !REG_FAIL_LOGGED.swap(true, Ordering::Relaxed) {
++                eprintln!(
++                    "reims-vgpu: {sel}: registered dma-buf import at {:#x} len {} refused: {}",
++                    at.as_ptr().addr(),
++                    len,
++                    no.why()
++                );
++            }
++            let last = match &no {
++                DmaBufNo::Rt(refusal) => Some(refusal),
++                DmaBufNo::TooLarge { .. } | DmaBufNo::Refused => None,
++            };
++            refused(device, sel, codes, (at, len), then, &no, last)
++        }
++    }
++}
++
  /// [`import_pages`]'s import of `pages` where rt refused their pointer with `error`, off Linux: as
  /// a copy ([`copied`]), counted as refused ([`IMPORTS_REFUSED`]); `None` where rt refuses that too,
  /// counted as rt's refusal of the pointer.
@@ -1618,7 +2005,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn by_dma_buf(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -2091,7 +2091,7 @@ fn by_dma_buf(
+@@ -2091,7 +2152,7 @@ fn by_dma_buf(
  }
  
  /// Why a dma-buf of an import's pages was not imported ([`dma_buf`]).
@@ -1627,7 +2014,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  #[derive(Debug)]
  enum DmaBufNo {
      /// More runs of file pages, or more bytes, than one dma-buf holds.
-@@ -2107,7 +2107,7 @@ enum DmaBufNo {
+@@ -2107,7 +2168,7 @@ enum DmaBufNo {
      Rt(rt::Error),
  }
  
@@ -1636,7 +2023,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  impl DmaBufNo {
      /// The refusal, in words.
      fn why(&self) -> String {
-@@ -2125,7 +2125,7 @@ impl DmaBufNo {
+@@ -2125,12 +2186,13 @@ impl DmaBufNo {
  /// ([`HostMappings`]) until rt frees it; else why none was imported, `release` dropped unrun.
  /// Pages more than one dma-buf holds go as several bound behind one buffer ([`dma_bufs`]),
  /// counted there.
@@ -1645,7 +2032,44 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn dma_buf(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -2189,7 +2189,7 @@ fn dma_buf(
+     (at, len): (NonNull<u8>, u64),
+     release: Released,
++    track_over: bool,
+ ) -> Result<(rt::Block, u64), DmaBufNo> {
+     use crate::os::LendRefusal;
+     #[cfg(test)]
+@@ -2169,14 +2231,26 @@ fn dma_buf(
+     let mapped = device.known_blocks().mapped.clone();
+     let id = Arc::new(OnceLock::new());
+     let release = release(mapped.clone(), Arc::clone(&id));
+-    match device
+-        .rt()
+-        .import_dma_buf(lent.fd, lent.size, Some(release))
+-    {
++    let imported = if track_over {
++        device
++            .rt()
++            .import_dma_buf_tracked(lent.fd, lent.size, Some(release))
++    } else {
++        device.rt().import_dma_buf(lent.fd, lent.size, Some(release))
++    };
++    match imported {
+         Ok((block, _)) => {
+             let _ = id.set(block.id);
+             let first = at.as_ptr().addr().to_u64().wrapping_sub(skip);
+             mapped.0.lock().insert(block.id, first);
++            #[cfg(target_os = "android")]
++            if track_over
++                && let Some(home) = NonNull::new(at.as_ptr().wrapping_sub(skip.to_usize()))
++            {
++                // SAFETY: `home..home + lent.size` is the registered dma-buf mapping kept alive
++                // until `release` runs (after `metal2vulkan-runtime` frees `block`).
++                unsafe { super::dma_watch::register(block.clone(), home, lent.size) };
++            }
+             Ok((block, skip))
+         }
+         Err(refusal) => Err(DmaBufNo::Rt(refusal)),
+@@ -2189,7 +2263,7 @@ fn dma_buf(
  /// first byte ([`HostMappings`]) until rt frees the import. `memory` goes with the import's
  /// release, after rt freed it, the block's host address forgotten first, so no CPU or GPU access
  /// outlives it. Else why rt made no block, `memory` dropped.
@@ -1654,7 +2078,16 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  pub fn import_host_block(
      device: &RtObj<RtDevice>,
      memory: crate::os::RegionMemory,
-@@ -2226,7 +2226,7 @@ pub fn import_host_block(
+@@ -2204,7 +2278,7 @@ pub fn import_host_block(
+             drop(memory);
+         })
+     });
+-    match dma_buf(device, "pool block", (at, len), release) {
++    match dma_buf(device, "pool block", (at, len), release, false) {
+         // The memory's pages start its file, so the dma-buf starts at its first byte.
+         Ok((block, 0)) => Ok(block),
+         Ok((block, skip)) => {
+@@ -2226,7 +2300,7 @@ pub fn import_host_block(
  /// one buffer on the device, the host makes none, or rt refuses them, counted
  /// ([`IMPORTS_DMA_BUFS_REFUSED`]), and `too_large`; rt's quiescing is rt's refusal. `release`
  /// dropped unrun where none was imported.
@@ -1663,7 +2096,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn dma_bufs(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -2290,7 +2290,7 @@ fn dma_bufs(
+@@ -2290,7 +2364,7 @@ fn dma_bufs(
  /// were imported ([`IMPORTS_DMA_BUFS_REFUSED`]), for the reason numbered `said` (rt binds none
  /// here, the host made none, rt refused them); the process's first of each logged, `why` in
  /// words.
@@ -1672,7 +2105,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn dma_bufs_refused(sel: &'static str, said: usize, why: &dyn std::fmt::Display) {
      crate::answer::count_kind(IMPORTS_DMA_BUFS_REFUSED);
      if !DMA_BUFS_REFUSED_SAID[said].swap(true, Ordering::Relaxed) {
-@@ -2304,17 +2304,17 @@ fn dma_bufs_refused(sel: &'static str, said: usize, why: &dyn std::fmt::Display)
+@@ -2304,17 +2378,17 @@ fn dma_bufs_refused(sel: &'static str, said: usize, why: &dyn std::fmt::Display)
  }
  
  /// Whether the process logged its first import made as several dma-bufs ([`dma_bufs`]).
@@ -1693,7 +2126,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn dma_buf_made(sel: &'static str, kind: &'static str, len: u64, why: &dyn std::fmt::Display) {
      crate::answer::count_kind(IMPORTS_DMA_BUF);
      super::diag::import_path(kind, ImportPath::DmaBuf, len);
-@@ -2331,7 +2331,7 @@ fn dma_buf_made(sel: &'static str, kind: &'static str, len: u64, why: &dyn std::
+@@ -2331,7 +2405,7 @@ fn dma_buf_made(sel: &'static str, kind: &'static str, len: u64, why: &dyn std::
  /// Counts an import for `sel` whose pages rt refused both as a dma-buf, with `dma_buf`, and by
  /// their pointer, with `pointer`, in either order ([`IMPORTS_DMA_BUF_AND_POINTER_REFUSED`]); the
  /// process's first logged, naming both. Nothing where either is rt's quiescing.
@@ -1702,7 +2135,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn both_refused(sel: &'static str, dma_buf: &rt::Error, pointer: &rt::Error) {
      if matches!(dma_buf, rt::Error::Quiesced) || matches!(pointer, rt::Error::Quiesced) {
          return;
-@@ -2349,7 +2349,7 @@ fn both_refused(sel: &'static str, dma_buf: &rt::Error, pointer: &rt::Error) {
+@@ -2349,7 +2423,7 @@ fn both_refused(sel: &'static str, dma_buf: &rt::Error, pointer: &rt::Error) {
  
  /// Whether the process logged its first import whose dma-buf and pointer rt both refused
  /// ([`both_refused`]).
@@ -1711,7 +2144,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  static BOTH_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
  
  /// The import of `pages`, the `len` bytes of whole pages at their address, for `sel`, for a make
-@@ -2358,7 +2358,7 @@ static BOTH_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+@@ -2358,7 +2432,7 @@ static BOTH_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
  /// refuses the copy too, or `last` is rt's quiescing, counted as rt's last refusal of the pages,
  /// `last`, or where rt was asked for nothing past the dma-buf (the pages left in a dma-buf's
  /// mapping, [`UNMAPPED`]), as rt's limit, a gap of the platform's own.
@@ -1720,7 +2153,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  fn refused(
      device: &RtObj<RtDevice>,
      sel: &'static str,
-@@ -2485,7 +2485,7 @@ fn refused_uncopied(sel: &'static str, uncopied: &super::copied::Uncopied) {
+@@ -2485,7 +2559,7 @@ fn refused_uncopied(sel: &'static str, uncopied: &super::copied::Uncopied) {
  }
  
  /// Whether the process logged its first import made as a dma-buf.
@@ -1729,7 +2162,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  static DMA_BUF_SAID: AtomicBool = AtomicBool::new(false);
  
  /// Counts rt's refusal `error` of an import of `len` bytes for `sel`, for a make whose imports are
-@@ -2515,7 +2515,7 @@ thread_local! {
+@@ -2515,7 +2589,7 @@ thread_local! {
      static POINTER_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
  }
  
@@ -1738,7 +2171,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  thread_local! {
      /// Whether this thread's imports find the host making no dma-buf of their pages (the tests').
      static HOST_MAKES_NO_DMA_BUF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-@@ -2755,7 +2755,7 @@ const KIND_ONLY_WHYS: [&str; 8] = [
+@@ -2755,7 +2829,7 @@ const KIND_ONLY_WHYS: [&str; 8] = [
  /// ("Dma-bufs of the pages"). A pointer rt refuses is imported as a copy, a block of rt's own,
  /// whose kind is `own`.
  pub fn pages_memory_kind() -> Option<&'static str> {
@@ -1747,7 +2180,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
  }
  
  impl RtObj<RtBuffer> {
-@@ -2805,7 +2805,7 @@ impl RtObj<RtBuffer> {
+@@ -2805,7 +2879,7 @@ impl RtObj<RtBuffer> {
          let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
              made.new_texture(d, index, offset, bytes_per_row)
          };
@@ -1756,7 +2189,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      }
  
      /// rt's texture of a two-plane YCbCr format over plane 0 of the surface the buffer stands
-@@ -2825,7 +2825,14 @@ impl RtObj<RtBuffer> {
+@@ -2825,7 +2899,14 @@ impl RtObj<RtBuffer> {
          let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
              made.new_ycbcr_texture(d, index, planes, conversion)
          };
@@ -1772,7 +2205,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      }
  
      /// The texture `over` makes of the buffer's rt buffer, rt's descriptor and its index, lying
-@@ -2836,6 +2843,7 @@ impl RtObj<RtBuffer> {
+@@ -2836,6 +2917,7 @@ impl RtObj<RtBuffer> {
          descriptor: &RtObj<TextureFields>,
          (offset, bytes_per_row): (u64, u64),
          taken: u64,
@@ -1780,23 +2213,48 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
          over: impl FnOnce(
              &rt::Buffer,
              &rt::TextureDescriptor,
-@@ -2854,6 +2862,15 @@ impl RtObj<RtBuffer> {
+@@ -2854,6 +2936,22 @@ impl RtObj<RtBuffer> {
          let diag = |shape: &Shape| Made::over_buffer(made, shape, in_buffer);
          let (desc, copied) = (descriptor.desc(), self.copied.as_ref());
          let texture = texture::make_over(&self.device, sel, &desc, held, over, diag, copied);
-+        if single_plane && copied.is_some()
++        if single_plane
++            && (copied.is_some() || self.dma_watch.is_some())
 +            && let Some(texture) = &texture
 +        {
 +            let bytes = texel_bytes(&desc, offset, bytes_per_row, self.byte_length());
 +            let base = made.offset();
-+            texture.set_copied_range(
-+                base.saturating_add(bytes.start)..base.saturating_add(bytes.end),
-+            );
++            let range = base.saturating_add(bytes.start)..base.saturating_add(bytes.end);
++            if copied.is_some() {
++                texture.set_copied_range(range.clone());
++            }
++            if let Some(tracked) = &self.dma_watch
++                && let Some(watch) = super::dma_watch::OverWatch::new(Arc::clone(tracked), range)
++            {
++                texture.set_over_watch(watch);
++            }
 +        }
          self.lies_under(texture.as_ref(), &desc, offset, bytes_per_row);
          texture
      }
-@@ -4902,7 +4919,7 @@ mod tests {
+@@ -3010,10 +3108,14 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+         self.rt.get().map_or(0, rt::Buffer::gpu_address)
+     }
+ 
+-    /// The copy of host pages it lies over (`super::copied`), where it lies over one.
++    /// The copy of host pages (`super::copied`) or tracked dma-buf (`super::dma_watch`) it lies
++    /// over, where it lies over one.
+     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
+-        let copied = self.copied.as_ref()?;
+-        Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy)
++        if let Some(copied) = self.copied.as_ref() {
++            return Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy);
++        }
++        let dma = self.dma_watch.as_ref()?;
++        Some(Arc::clone(dma) as crate::core::platform::command::EscapedCopy)
+     }
+ 
+     /// rt's; a deferred buffer's own, whose memory is not made.
+@@ -4902,7 +5004,7 @@ mod tests {
      /// its `contents` the bytes; each release runs once rt freed its import, and the device then
      /// forgets its mapping. Where the device imports no dma-buf, the buffer is made over a copy,
      /// counted, and the test says so.
@@ -1805,7 +2263,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn dma_bufs_of_pages_on_vulkan() {
          use crate::core::num::ToU64 as _;
-@@ -5111,7 +5128,7 @@ mod tests {
+@@ -5111,7 +5213,7 @@ mod tests {
      /// made by the host, and not as too large for one dma-buf; its bytes are the pages the view
      /// shows, which a blit reads and writes. The device then makes buffers, and imports a run of
      /// pages, as before.
@@ -1814,7 +2272,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn views_of_two_runs_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5249,7 +5266,7 @@ mod tests {
+@@ -5249,7 +5351,7 @@ mod tests {
      /// whose bytes a blit reads and writes through the import. Its deallocator runs once rt freed
      /// the import, and the device then forgets it. Where the host makes no dma-buf (no udmabuf),
      /// the buffer is made over a copy, counted, and the test says so.
@@ -1823,7 +2281,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn a_region_span_imports_as_a_dma_buf_where_no_pointer_is_taken_on_vulkan() {
          let platform = RtPlatform::new();
-@@ -5344,7 +5361,7 @@ mod tests {
+@@ -5344,7 +5446,7 @@ mod tests {
      /// copy, counted as too large, copied and as no several dma-bufs imported. Its `contents` are
      /// the view, whose last page is the file's last run. Where the host makes no dma-buf, or
      /// udmabuf takes more runs than the test makes, unchecked.
@@ -1832,7 +2290,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn views_past_one_dma_buf_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5499,7 +5516,7 @@ mod tests {
+@@ -5499,7 +5601,7 @@ mod tests {
      /// no dma-buf went, each once; else by its pointer. Where rt refuses that pointer too (RADV's,
      /// of a file's pages), made over a copy, counted as refused and copied. Its bytes are the
      /// pages the view shows.
@@ -1841,7 +2299,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn views_whose_dma_buf_went_nowhere_count_why_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5572,7 +5589,7 @@ mod tests {
+@@ -5572,7 +5674,7 @@ mod tests {
      /// files again: by its pointer, or, where rt refuses that (RADV's, of a file's pages), as a
      /// dma-buf of the files behind them, or a copy, none counted as from its files. Its bytes are
      /// the pages the view shows. Where views are not mapped through dma-bufs here, unchecked.
@@ -1850,7 +2308,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn views_after_one_refused_through_dma_bufs_are_mapped_from_files_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5655,7 +5672,7 @@ mod tests {
+@@ -5655,7 +5757,7 @@ mod tests {
      /// behind them, or a copy, none counted as from its files. Nothing set views from their files
      /// for every view. Its bytes are the pages the view shows. Where the host makes no dma-buf, or
      /// udmabuf takes 4,096 runs or more, unchecked.
@@ -1859,7 +2317,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      #[test]
      fn views_past_one_dma_buf_are_mapped_from_files_where_none_several_bind_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5736,7 +5753,7 @@ mod tests {
+@@ -5736,7 +5838,7 @@ mod tests {
      /// lies in a dma-buf's mapping, and one over a run of a file's pages, whose pointer goes
      /// first, are each made over a copy, counted as refused, copied, and as both refused once.
      /// Their `contents` are the pages. Where the host makes no dma-buf, unchecked.
@@ -1869,7 +2327,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/command.rs w/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
-index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb475b64c658 100644
+index 33a13c76e609e8b00622a204a2193d41c695bb74..0e2a56752679d4122acd557a11ac03940d2d33df 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
 @@ -1039,7 +1039,7 @@ impl Kept {
@@ -1881,7 +2339,7 @@ index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb47
      }
  
      /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
-@@ -1356,11 +1356,16 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+@@ -1356,16 +1356,23 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                      failure.completed(made.error());
                  }),
              );
@@ -1897,11 +2355,42 @@ index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb47
              };
 -            let copies = self.kept.copies().take();
 +            let mut copies = self.kept.copies().take();
++            let dma_used = self.kept.copies().take_dma();
 +            super::copied::prune_unwritten(&mut copies, &self.rt);
              let merges = super::copied::writes(&copies);
              let flights = Arc::clone(&self.failure.loss.flights);
              if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
-@@ -1393,7 +1398,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 seen.insert(0, Box::new(merge));
+             }
++            let dma_has_work = !dma_used.is_empty();
+             self.kept.uses().submitted();
+             let kept = self.kept.take();
+             if !kept.is_empty() {
+@@ -1382,6 +1389,23 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                 if !submission.is_empty() {
+                     self.rt.add_scheduled_handler(run(submission))?;
+                 }
++                if dma_has_work {
++                    if unbound_reads || unbound_writes {
++                        dma_used.declare_escaped(&self.rt)?;
++                    }
++                    // Check over-texture fingerprints before commit so ExportedOvers marks
++                    // modified textures ahead of this commit's sequence number.
++                    dma_used.sync_watches();
++                    let dma_invalidates = dma_used.written_blocks(&self.rt, unbound_writes);
++                    if !dma_invalidates.is_empty() {
++                        seen.insert(
++                            0,
++                            Box::new(move |_made: &rt::CommandBuffer| {
++                                super::dma_watch::invalidate_on_complete(&dma_invalidates);
++                            }),
++                        );
++                    }
++                }
+                 let handed = Arc::clone(&self.handed);
+                 let card = crate::core::trip::card();
+                 let settle = SettleMark::new(&self.failure.loss.flights);
+@@ -1393,7 +1417,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                      card.clone(),
                      settles,
                  ))?;
@@ -1912,8 +2401,21 @@ index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb47
                  super::copied::copy_in(&copies);
                  self.kept.takes().take(&self.device);
                  // Not complete until its first completed handler runs, which a refusal never runs.
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs w/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+index e237bf67c1d08cb1101a83430b1f940c1b8082ed..25b3b5b6ccc21a631ee63d39d03fc94c315c176f 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/compute.rs
+@@ -488,7 +488,7 @@ pub(super) fn declared<'r>(
+ /// an indirect or condition buffer's and a resource's declared for reading alone. Its textures are
+ /// noted as they bind ([`Kept::used`]).
+ fn note_copies(used: &Used, cmd: &ComputeCmd<'_, RtPlatform>) {
+-    if !super::copied::any() {
++    if !super::copied::any_tracked() {
+         return;
+     }
+     match cmd {
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
-index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445614db761 100644
+index 0814291e0c1513aeadbd17a119abafa962e4e633..81c0be82b77352b86cee523f00ec3e0e70c08c9b 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
 @@ -159,7 +159,7 @@
@@ -1942,7 +2444,20 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
      if kind == Kind::Drops {
          copied.why = crate::core::platform::values::pages_why();
      }
-@@ -563,7 +564,7 @@ pub(super) struct CopyUse {
+@@ -517,6 +518,12 @@ pub(super) fn any() -> bool {
+     LIVE.load(Ordering::Acquire) > 0
+ }
+ 
++/// Whether either a `Copied` host-page copy or a tracked zero-copy `dma-buf` (`super::dma_watch`)
++/// is currently live.
++pub(super) fn any_tracked() -> bool {
++    any() || super::dma_watch::any()
++}
++
+ /// Whether the block `id` is a live copy whose GPU writes are dropped ("Writes dropped").
+ pub(super) fn drops(id: rt::BlockId) -> bool {
+     of(id).is_some_and(|copied| copied.kind.drops())
+@@ -563,7 +570,7 @@ pub(super) struct CopyUse {
  /// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
  /// from that many takes every byte of the copy, so a sync goes through at most as many runs of
  /// chunks, plus one for the other side's.
@@ -1951,7 +2466,38 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
  
  /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
  #[derive(Clone, Debug, PartialEq, Eq)]
-@@ -725,22 +726,39 @@ impl Used {
+@@ -637,11 +644,13 @@ impl Ranges {
+     }
+ }
+ 
+-/// The copies a command buffer uses, each once, with the ranges it can read or write ("Synced
+-/// for the command buffers that use it"), noted by its encoders as they set or declare an object
+-/// over one, and taken at its commit.
++/// The copies and tracked dma-buf watches a command buffer uses, each once, noted by its encoders
++/// as they set or declare an object over one, and taken at its commit.
+ #[derive(Clone, Default)]
+-pub struct Used(Arc<Mutex<Vec<CopyUse>>>);
++pub struct Used(
++    Arc<Mutex<Vec<CopyUse>>>,
++    Arc<Mutex<super::dma_watch::DmaUsed>>,
++);
+ 
+ impl Used {
+     /// The command buffer uses `copied`, where it is a copy (an object over none holds `None`), in
+@@ -690,6 +699,12 @@ impl Used {
+         writes: bool,
+         ranges: impl IntoIterator<Item = Range<u64>>,
+     ) {
++        if writes
++            && let Some(tracked) = buffer.dma_watch()
++            && tracked.has_watches()
++        {
++            self.1.lock().add_may_write(tracked);
++        }
+         let Some(copied) = buffer.copied() else {
+             return;
+         };
+@@ -725,22 +740,47 @@ impl Used {
          });
      }
  
@@ -1959,6 +2505,9 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
 +    /// exact byte range where known (single-plane buffer textures and their views), else the whole
 +    /// copy.
 +    pub(super) fn texture(&self, texture: &super::texture::RtTexture, writes: bool) {
++        if let Some(watch) = texture.over_watch() {
++            self.1.lock().add_watch(watch, writes);
++        }
 +        let Some(copied) = texture.copied() else {
 +            return;
 +        };
@@ -1991,6 +2540,11 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
 +    /// within its copy, where it lies over one.
      pub(super) fn heap(&self, heap: &RtHeap) {
 -        self.add(heap.copied(), true);
++        if let Some(tracked) = heap.dma_watch()
++            && tracked.has_watches()
++        {
++            self.1.lock().add_may_write(tracked);
++        }
 +        let Some(copied) = heap.copied() else {
 +            return;
 +        };
@@ -1998,7 +2552,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
      }
  
      /// The command buffer declares `resource` for `usage` (`useResource:usage:`): its copy, where
-@@ -749,8 +767,10 @@ impl Used {
+@@ -749,8 +789,10 @@ impl Used {
      pub(super) fn resource(&self, resource: &ResourceRef<'_, RtPlatform>, usage: u64) {
          let reads_alone = usage != 0 && usage & !(USAGE_READ | USAGE_SAMPLE) == 0;
          match resource {
@@ -2011,7 +2565,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
              ResourceRef::Icb(_) => {}
          }
      }
-@@ -761,11 +781,12 @@ impl Used {
+@@ -761,12 +803,20 @@ impl Used {
      pub(super) fn escaped(
          &self,
          escapes: &crate::core::platform::command::EscapedCopies,
@@ -2019,13 +2573,35 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
      ) -> Vec<Arc<Copied>> {
          let mut escaped = Vec::new();
          for copy in escapes.copies() {
-             if let Ok(copied) = copy.downcast::<Copied>() {
+-            if let Ok(copied) = copy.downcast::<Copied>() {
 -                self.add(Some(&copied), true);
-+                self.add(Some(&copied), writes);
-                 escaped.push(copied);
+-                escaped.push(copied);
++            match copy.downcast::<Copied>() {
++                Ok(copied) => {
++                    self.add(Some(&copied), writes);
++                    escaped.push(copied);
++                }
++                Err(copy) => {
++                    if let Ok(tracked) = copy.downcast::<super::dma_watch::TrackedDmaBuf>() {
++                        self.1.lock().add_escaped(tracked, writes);
++                    }
++                }
              }
          }
-@@ -804,6 +825,27 @@ pub(super) fn declare(
+         escaped
+@@ -776,6 +826,11 @@ impl Used {
+     pub(super) fn take(&self) -> Vec<CopyUse> {
+         std::mem::take(&mut *self.0.lock())
+     }
++
++    /// The tracked dma-buf watches and written/escaped blocks used, taken: none is used since.
++    pub(super) fn take_dma(&self) -> super::dma_watch::DmaUsed {
++        std::mem::take(&mut *self.1.lock())
++    }
+ }
+ 
+ /// Declares to rt each of `escaped`, the escaped copies a commit of `commands` syncs, as a use
+@@ -804,6 +859,27 @@ pub(super) fn declare(
      Ok(())
  }
  
@@ -2053,7 +2629,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
  /// Whether the completion of the command buffer that uses `copies` has one to sync
  /// ([`merging`]): a use that can write a copy whose GPU writes reach its pages, which it merges
  /// back, or one of unchanging pages, which it writes again. A copy of other read-only pages is
-@@ -1130,29 +1172,83 @@ impl Copied {
+@@ -1130,29 +1206,83 @@ impl Copied {
              Kind::Unchanging { .. } => return (0, 0),
          }
          let mut base = self.base.lock();
@@ -2151,7 +2727,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
          }
          (written, scanned)
      }
-@@ -1199,6 +1295,9 @@ impl Copied {
+@@ -1199,6 +1329,9 @@ impl Copied {
                      past - at,
                  );
              }
@@ -2161,7 +2737,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
              written += (past - at).to_u64();
          }
          (written, written)
-@@ -1208,29 +1307,64 @@ impl Copied {
+@@ -1208,29 +1341,64 @@ impl Copied {
      /// still are the base's, and the base takes the copy's: the bytes written.
      fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
          let mut base = self.base.lock();
@@ -2242,7 +2818,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
                  }
              }
          }
-@@ -1250,19 +1384,26 @@ impl Copied {
+@@ -1250,19 +1418,26 @@ impl Copied {
          // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
          // read.
          unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
@@ -2275,7 +2851,7 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
  }
  
  /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
-@@ -1899,4 +2040,59 @@ mod tests {
+@@ -1899,4 +2074,59 @@ mod tests {
              "the chunk read alone again"
          );
      }
@@ -2336,10 +2912,18 @@ index 0814291e0c1513aeadbd17a119abafa962e4e633..e4b45ec20d761ce24b9964f9885f9445
 +    }
  }
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs w/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-index 0f92fda5a33c801faf7d563863bb2de4a76e3006..79463af1ad052546c3eb2d66d23469048ab5822b 100644
+index 0f92fda5a33c801faf7d563863bb2de4a76e3006..2abbc1ca82d2d27a473b0606d514aeb92f1f56ff 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
-@@ -573,7 +573,7 @@ impl PassFields {
+@@ -566,14 +566,14 @@ impl PassFields {
+     /// Notes in `used` the copies the pass's attachments, their resolves and its visibility
+     /// result buffer lie over ([`super::copied::Used`]), each in a use that can write it.
+     pub fn note_copies(&self, used: &super::copied::Used) {
+-        if !super::copied::any() {
++        if !super::copied::any_tracked() {
+             return;
+         }
+         let pass = self.lock();
          let attachments = (pass.colors.iter()).chain([&pass.depth, &pass.stencil]);
          for a in attachments {
              for texture in [&a.texture, &a.resolve_texture].into_iter().flatten() {
@@ -2361,14 +2945,564 @@ index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7f
      crate::os::learn_dma_buf_granule(device.dma_buf_granule());
      let present_fences =
          fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/dma_watch.rs w/crates/reims-vgpu-vulkan/src/rt_platform/dma_watch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fe8a2190a978fc526f4b3e5c09688092dc0aea7
+--- /dev/null
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/dma_watch.rs
+@@ -0,0 +1,530 @@
++//! Lightweight over-texture host-write watching for zero-copy Android `dma-buf` blocks
++//! (`metal2vulkan_runtime::Device::import_dma_buf_tracked`).
++//!
++//! Ordinary buffers (vertex, uniform, index, indirect, storage, BDA) in a zero-copy `dma-buf`
++//! require zero CPU scanning, zero shadow memory, and zero copies. Textures created over buffers
++//! (`Buffer::new_texture`) on GPUs that lack linear-tiling filtering (such as PowerVR CXTP-48-1536,
++//! which lacks `VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT` on linear images) must live in
++//! optimal-tiled copy images (`ExportedOvers`). Without announcing host writes, the runtime would
++//! re-copy every over-texture on every submission.
++//!
++//! Each `OverWatch` stores a 16-byte 128-bit content fingerprint (computed via 4-way interleaved
++//! ARMv8 hardware `crc32cx` when available, with a 4-way scalar fallback) for its texture's exact
++//! byte slice and calls `Block::host_writes_done` only when bytes change, eliminating both shadow
++//! RAM/copies and redundant GPU `vkCmdCopyBufferToImage` uploads.
++
++use std::collections::BTreeMap;
++use std::ops::Range;
++use std::ptr::NonNull;
++use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Weak};
++
++use metal2vulkan_runtime as rt;
++
++use crate::core::num::ToUsize as _;
++use crate::core::sync::Mutex;
++
++/// Live tracked dma-bufs by their runtime block id.
++static TRACKED: Mutex<BTreeMap<rt::BlockId, Entry>> = Mutex::new(BTreeMap::new());
++
++/// Count of live tracked dma-bufs so hot paths pay one relaxed load when none exist.
++static LIVE: AtomicUsize = AtomicUsize::new(0);
++
++/// Entry in [`TRACKED`]: holds a weak reference plus a short-lived strong hold until [`Fresh`]
++/// drops after the owning heap or buffer takes its own `Arc<TrackedDmaBuf>`.
++struct Entry {
++    tracked: Weak<TrackedDmaBuf>,
++    fresh: Option<Arc<TrackedDmaBuf>>,
++}
++
++/// A zero-copy `dma-buf` block imported with `import_dma_buf_tracked`, whose host pages stay
++/// mapped until `metal2vulkan-runtime` frees `block` and runs the import release callback.
++pub struct TrackedDmaBuf {
++    /// Host pointer to byte 0 of `block`, valid for the lifetime of `block`.
++    home: NonNull<u8>,
++    /// Length of the imported dma-buf in bytes.
++    len: u64,
++    /// Handle keeping the runtime block alive until all objects over it drop.
++    block: rt::Block,
++    /// Number of live [`OverWatch`] textures over this block.
++    watch_count: AtomicUsize,
++    /// Weak handles to live [`OverWatch`] textures so GPU writes can invalidate cached hashes.
++    watches: Mutex<Vec<Weak<OverWatch>>>,
++}
++
++// SAFETY: `home` points to host-mapped shared pages kept alive until `block`'s import release runs
++// (after `TrackedDmaBuf` drops); reads use relaxed atomics and `watches` is mutex-protected.
++unsafe impl Send for TrackedDmaBuf {}
++// SAFETY: as for `Send`.
++unsafe impl Sync for TrackedDmaBuf {}
++
++impl Drop for TrackedDmaBuf {
++    fn drop(&mut self) {
++        let mut tracked = TRACKED.lock();
++        let ours = tracked
++            .get(&self.block.id)
++            .is_some_and(|e| std::ptr::eq(e.tracked.as_ptr(), self));
++        let gone = ours.then(|| tracked.remove(&self.block.id)).flatten();
++        drop(tracked);
++        if gone.is_some() {
++            LIVE.fetch_sub(1, Ordering::Release);
++        }
++    }
++}
++
++impl TrackedDmaBuf {
++    /// Runtime block id of this dma-buf import.
++    pub(super) fn block_id(&self) -> rt::BlockId {
++        self.block.id
++    }
++
++    /// Whether any live over-texture watches this block.
++    pub(super) fn has_watches(&self) -> bool {
++        self.watch_count.load(Ordering::Acquire) > 0
++    }
++
++    /// Clears cached fingerprints on every live over-texture in this block after a GPU write so
++    /// any subsequent CPU write (even one restoring earlier bytes) is detected cleanly.
++    pub(super) fn invalidate_watches(&self) {
++        if !self.has_watches() {
++            return;
++        }
++        let live: Vec<Arc<OverWatch>> = {
++            let mut watches = self.watches.lock();
++            let mut out = Vec::with_capacity(watches.len());
++            watches.retain(|w| match w.upgrade() {
++                Some(strong) => {
++                    out.push(strong);
++                    true
++                }
++                None => false,
++            });
++            out
++        };
++        for watch in live {
++            *watch.last_hash.lock() = None;
++        }
++    }
++}
++
++/// Registers a newly imported tracked dma-buf block until [`Fresh`] hands ownership to the heap
++/// or buffer made over it.
++///
++/// # Safety
++///
++/// `[home, home + len)` must remain mapped readable for the entire lifetime of `block` (until its
++/// import release callback runs after `metal2vulkan-runtime` frees it).
++#[cfg_attr(
++    not(target_os = "android"),
++    expect(dead_code, reason = "registered on Android dma-buf imports")
++)]
++pub(super) unsafe fn register(block: rt::Block, home: NonNull<u8>, len: u64) {
++    let id = block.id;
++    let tracked = Arc::new(TrackedDmaBuf {
++        home,
++        len,
++        block,
++        watch_count: AtomicUsize::new(0),
++        watches: Mutex::new(Vec::new()),
++    });
++    let entry = Entry {
++        tracked: Arc::downgrade(&tracked),
++        fresh: Some(tracked),
++    };
++    let replaced = TRACKED.lock().insert(id, entry);
++    drop(replaced);
++    LIVE.fetch_add(1, Ordering::Release);
++}
++
++/// Whether any tracked dma-buf block is currently live.
++pub(super) fn any() -> bool {
++    LIVE.load(Ordering::Acquire) > 0
++}
++
++/// Looks up the live [`TrackedDmaBuf`] for `id`, if any.
++pub(super) fn of(id: rt::BlockId) -> Option<Arc<TrackedDmaBuf>> {
++    if !any() {
++        return None;
++    }
++    let tracked = TRACKED.lock();
++    tracked.get(&id).and_then(|entry| entry.tracked.upgrade())
++}
++
++/// Releases the temporary strong hold added by [`register`] once the caller's object holds its
++/// own `Arc<TrackedDmaBuf>` (or drops if object creation failed).
++pub(super) struct Fresh(pub(super) rt::BlockId);
++
++impl Drop for Fresh {
++    fn drop(&mut self) {
++        if !any() {
++            return;
++        }
++        let fresh = TRACKED
++            .lock()
++            .get_mut(&self.0)
++            .and_then(|entry| entry.fresh.take());
++        drop(fresh);
++    }
++}
++
++/// Watches the exact byte slice `[start, end)` of an over-texture inside a [`TrackedDmaBuf`].
++pub struct OverWatch {
++    tracked: Arc<TrackedDmaBuf>,
++    start: u64,
++    end: u64,
++    last_hash: Mutex<Option<[u32; 4]>>,
++}
++
++impl Drop for OverWatch {
++    fn drop(&mut self) {
++        self.tracked.watch_count.fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
++impl OverWatch {
++    /// Creates an over-texture watch for `range` inside `tracked`; `None` for an empty range.
++    pub(super) fn new(tracked: Arc<TrackedDmaBuf>, range: Range<u64>) -> Option<Arc<OverWatch>> {
++        let start = range.start.min(tracked.len);
++        let end = range.end.min(tracked.len);
++        if start >= end {
++            return None;
++        }
++        tracked.watch_count.fetch_add(1, Ordering::AcqRel);
++        let watch = Arc::new(OverWatch {
++            tracked: Arc::clone(&tracked),
++            start,
++            end,
++            last_hash: Mutex::new(None),
++        });
++        {
++            let mut watches = tracked.watches.lock();
++            if watches.len() >= 32 {
++                watches.retain(|w| w.strong_count() > 0);
++            }
++            watches.push(Arc::downgrade(&watch));
++        }
++        Some(watch)
++    }
++
++    /// The underlying tracked dma-buf block.
++    pub(super) fn tracked(&self) -> &Arc<TrackedDmaBuf> {
++        &self.tracked
++    }
++
++    /// Re-hashes `[start, end)` in host memory and notifies `Block::host_writes_done` only when
++    /// the fingerprint differs from the last synced commit.
++    pub(super) fn sync_if_changed(&self) {
++        let changed = {
++            let mut last = self.last_hash.lock();
++            // SAFETY: `[start, end)` is clamped within `tracked.len`, and `self.tracked` keeps
++            // `tracked.block` alive so `tracked.home` remains mapped readable.
++            let now = unsafe { hash_host_bytes(self.tracked.home, self.start, self.end) };
++            if *last == Some(now) {
++                false
++            } else {
++                *last = Some(now);
++                true
++            }
++        };
++        if changed {
++            let _ = self.tracked.block.host_writes_done(self.start, self.end);
++        }
++    }
++}
++
++/// Tracked dma-buf watches and potentially written/escaped blocks collected while recording a
++/// command buffer.
++#[derive(Default)]
++pub(super) struct DmaUsed {
++    watches: Vec<Arc<OverWatch>>,
++    may_write: Vec<Arc<TrackedDmaBuf>>,
++    escaped: Vec<Arc<TrackedDmaBuf>>,
++}
++
++impl DmaUsed {
++    /// Records a texture watch used by the command buffer (deduplicated by allocation pointer).
++    pub(super) fn add_watch(&mut self, watch: &Arc<OverWatch>, writes: bool) {
++        if !self.watches.iter().any(|w| Arc::ptr_eq(w, watch)) {
++            self.watches.push(Arc::clone(watch));
++        }
++        if writes {
++            self.add_may_write(watch.tracked());
++        }
++    }
++
++    /// Records a tracked dma-buf block that a command in this command buffer may write.
++    pub(super) fn add_may_write(&mut self, tracked: &Arc<TrackedDmaBuf>) {
++        if !tracked.has_watches() {
++            return;
++        }
++        if !self.may_write.iter().any(|t| Arc::ptr_eq(t, tracked)) {
++            self.may_write.push(Arc::clone(tracked));
++        }
++    }
++
++    /// Records an escaped tracked dma-buf block reachable via BDA.
++    pub(super) fn add_escaped(&mut self, tracked: Arc<TrackedDmaBuf>, writes: bool) {
++        if writes {
++            self.add_may_write(&tracked);
++        }
++        if !self.escaped.iter().any(|t| Arc::ptr_eq(t, &tracked)) {
++            self.escaped.push(tracked);
++        }
++    }
++
++    /// Whether no dma-buf work is pending for this command buffer.
++    pub(super) fn is_empty(&self) -> bool {
++        self.watches.is_empty() && self.may_write.is_empty() && self.escaped.is_empty()
++    }
++
++    /// Declares escaped dma-buf blocks via `use_heap` when a command buffer has unbound BDA
++    /// reads or writes so `metal2vulkan-runtime` runs `DMA_BUF_IOCTL_SYNC` on them.
++    pub(super) fn declare_escaped(&self, commands: &rt::CommandBuffer) -> Result<(), rt::Error> {
++        if self.escaped.is_empty() {
++            return Ok(());
++        }
++        let mut encoder = commands.compute_command_encoder(rt::DispatchType::Serial)?;
++        for tracked in &self.escaped {
++            encoder.use_heap(tracked.block_id())?;
++        }
++        encoder.end_encoding();
++        Ok(())
++    }
++
++    /// Checks every deduplicated over-texture watch used by this command buffer and announces
++    /// changed ranges via `Block::host_writes_done`.
++    pub(super) fn sync_watches(&self) {
++        for watch in &self.watches {
++            watch.sync_if_changed();
++        }
++    }
++
++    /// Returns the tracked dma-buf blocks whose over-textures must be invalidated because
++    /// `commands` actually writes to their block (or has unbound writes).
++    pub(super) fn written_blocks(
++        self,
++        commands: &rt::CommandBuffer,
++        unbound_writes: bool,
++    ) -> Vec<Arc<TrackedDmaBuf>> {
++        let mut out = Vec::new();
++        for tracked in self.may_write {
++            if (unbound_writes || commands.writes_tracked_block(tracked.block_id()))
++                && !out.iter().any(|t| Arc::ptr_eq(t, &tracked))
++            {
++                tracked.invalidate_watches();
++                out.push(tracked);
++            }
++        }
++        out
++    }
++}
++
++/// Invalidates cached hashes on `blocks` once the GPU work that wrote them completes.
++pub(super) fn invalidate_on_complete(blocks: &[Arc<TrackedDmaBuf>]) {
++    for tracked in blocks {
++        tracked.invalidate_watches();
++    }
++}
++
++/// Computes a 128-bit fingerprint of `[home + start, home + end)` using relaxed atomic loads
++/// (sound for guest-writable shared memory) and 4-way interleaved ARMv8 hardware CRC32C when
++/// available.
++///
++/// # Safety
++///
++/// `[home + start, home + end)` must be mapped readable for the duration of this call.
++unsafe fn hash_host_bytes(home: NonNull<u8>, start: u64, end: u64) -> [u32; 4] {
++    let len = end.saturating_sub(start).to_usize();
++    // SAFETY: caller guarantees `[home + start, home + end)` is mapped readable.
++    let ptr = unsafe { home.as_ptr().add(start.to_usize()) };
++    #[cfg(target_arch = "aarch64")]
++    {
++        if std::arch::is_aarch64_feature_detected!("crc") {
++            // SAFETY: `+crc` is detected and `[ptr, ptr + len)` is mapped readable.
++            return unsafe { hash_crc32c_aarch64(ptr, len) };
++        }
++    }
++    // SAFETY: `[ptr, ptr + len)` is mapped readable.
++    unsafe { hash_scalar(ptr, len) }
++}
++
++/// 4-way interleaved ARMv8 hardware CRC32C fingerprint (32 bytes per iteration).
++///
++/// # Safety
++///
++/// Caller must guarantee `+crc` is supported and `[ptr, ptr + len)` is mapped readable.
++#[cfg(target_arch = "aarch64")]
++#[target_feature(enable = "crc")]
++unsafe fn hash_crc32c_aarch64(mut ptr: *const u8, mut len: usize) -> [u32; 4] {
++    use core::arch::aarch64::{__crc32cb, __crc32cd};
++
++    let mut c0: u32 = 0x9e37_79b9;
++    let mut c1: u32 = 0x85eb_ca6b;
++    let mut c2: u32 = 0xc2b2_ae35;
++    let mut c3: u32 = 0x27d4_eb2f;
++    let total = len as u64;
++
++    // Advance to 8-byte alignment using relaxed atomic byte loads.
++    let lead = (ptr as usize).wrapping_neg() & 7;
++    let lead = lead.min(len);
++    for _ in 0..lead {
++        // SAFETY: within `[ptr, ptr + len)`.
++        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
++        c0 = __crc32cb(c0, b);
++        // SAFETY: within `[ptr, ptr + len)`.
++        ptr = unsafe { ptr.add(1) };
++        len -= 1;
++    }
++
++    // 4-way interleaved 32-byte bulk loop saturating ARMv8/v9 L2/L3 read bandwidth.
++    while len >= 32 {
++        // SAFETY: `ptr` is 8-byte aligned and at least 32 bytes remain.
++        let words = unsafe { &*ptr.cast::<[AtomicU64; 4]>() };
++        c0 = __crc32cd(c0, words[0].load(Ordering::Relaxed));
++        c1 = __crc32cd(c1, words[1].load(Ordering::Relaxed));
++        c2 = __crc32cd(c2, words[2].load(Ordering::Relaxed));
++        c3 = __crc32cd(c3, words[3].load(Ordering::Relaxed));
++        // SAFETY: at least 32 bytes remained.
++        ptr = unsafe { ptr.add(32) };
++        len -= 32;
++    }
++
++    let mut lane = 0usize;
++    while len >= 8 {
++        // SAFETY: `ptr` is 8-byte aligned and at least 8 bytes remain.
++        let w = unsafe { (*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
++        match lane & 3 {
++            0 => c0 = __crc32cd(c0, w),
++            1 => c1 = __crc32cd(c1, w),
++            2 => c2 = __crc32cd(c2, w),
++            _ => c3 = __crc32cd(c3, w),
++        }
++        lane += 1;
++        // SAFETY: at least 8 bytes remained.
++        ptr = unsafe { ptr.add(8) };
++        len -= 8;
++    }
++
++    while len > 0 {
++        // SAFETY: at least 1 byte remains.
++        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
++        c1 = __crc32cb(c1, b);
++        // SAFETY: at least 1 byte remained.
++        ptr = unsafe { ptr.add(1) };
++        len -= 1;
++    }
++
++    [
++        __crc32cd(c0, total),
++        __crc32cd(c1, total ^ 0x517c_c1b7_2722_0a95),
++        __crc32cd(c2, total.rotate_left(17)),
++        __crc32cd(c3, total.rotate_right(13)),
++    ]
++}
++
++/// 4-way interleaved scalar 128-bit fingerprint fallback using relaxed atomic loads.
++///
++/// # Safety
++///
++/// `[ptr, ptr + len)` must be mapped readable.
++unsafe fn hash_scalar(mut ptr: *const u8, mut len: usize) -> [u32; 4] {
++    const P0: u64 = 0xa076_1d64_78bd_642f;
++    const P1: u64 = 0xe703_7ed1_a0b4_28db;
++    const P2: u64 = 0x8ebc_6af0_9c88_c6e3;
++    const P3: u64 = 0x5899_65cc_7537_4cc3;
++
++    let mut h0 = P0 ^ (len as u64);
++    let mut h1 = P1;
++    let mut h2 = P2;
++    let mut h3 = P3;
++
++    let lead = (ptr as usize).wrapping_neg() & 7;
++    let lead = lead.min(len);
++    for _ in 0..lead {
++        // SAFETY: within `[ptr, ptr + len)`.
++        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
++        h0 = (h0 ^ u64::from(b)).wrapping_mul(P1).rotate_left(13);
++        // SAFETY: within `[ptr, ptr + len)`.
++        ptr = unsafe { ptr.add(1) };
++        len -= 1;
++    }
++
++    while len >= 32 {
++        // SAFETY: `ptr` is 8-byte aligned and at least 32 bytes remain.
++        let words = unsafe { &*ptr.cast::<[AtomicU64; 4]>() };
++        h0 = (h0 ^ words[0].load(Ordering::Relaxed))
++            .wrapping_mul(P1)
++            .rotate_left(27);
++        h1 = (h1 ^ words[1].load(Ordering::Relaxed))
++            .wrapping_mul(P2)
++            .rotate_left(31);
++        h2 = (h2 ^ words[2].load(Ordering::Relaxed))
++            .wrapping_mul(P3)
++            .rotate_left(29);
++        h3 = (h3 ^ words[3].load(Ordering::Relaxed))
++            .wrapping_mul(P0)
++            .rotate_left(23);
++        // SAFETY: at least 32 bytes remained.
++        ptr = unsafe { ptr.add(32) };
++        len -= 32;
++    }
++
++    while len >= 8 {
++        // SAFETY: `ptr` is 8-byte aligned and at least 8 bytes remain.
++        let w = unsafe { (*ptr.cast::<AtomicU64>()).load(Ordering::Relaxed) };
++        h0 = (h0 ^ w).wrapping_mul(P1).rotate_left(27);
++        // SAFETY: at least 8 bytes remained.
++        ptr = unsafe { ptr.add(8) };
++        len -= 8;
++    }
++
++    while len > 0 {
++        // SAFETY: at least 1 byte remains.
++        let b = unsafe { (*ptr.cast::<AtomicU8>()).load(Ordering::Relaxed) };
++        h1 = (h1 ^ u64::from(b)).wrapping_mul(P2).rotate_left(11);
++        // SAFETY: at least 1 byte remains.
++        ptr = unsafe { ptr.add(1) };
++        len -= 1;
++    }
++
++    let a = h0 ^ h2.rotate_left(19);
++    let b = h1 ^ h3.rotate_left(23);
++    [a as u32, (a >> 32) as u32, b as u32, (b >> 32) as u32]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fingerprint_detects_single_bit_changes_at_all_alignments() {
++        let mut buf = vec![0x5au8; 4111];
++        for (i, b) in buf.iter_mut().enumerate() {
++            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
++        }
++        let base = NonNull::new(buf.as_mut_ptr()).expect("non-null vec");
++        for &(start, end) in &[
++            (0u64, 1u64),
++            (1, 7),
++            (3, 35),
++            (0, 32),
++            (5, 4096),
++            (0, buf.len() as u64),
++        ] {
++            let h1 = unsafe { hash_host_bytes(base, start, end) };
++            let h2 = unsafe { hash_host_bytes(base, start, end) };
++            assert_eq!(h1, h2, "deterministic for {start}..{end}");
++
++            for &pos in &[start, (start + end) / 2, end - 1] {
++                let idx = pos as usize;
++                buf[idx] ^= 0x01;
++                let h_changed = unsafe { hash_host_bytes(base, start, end) };
++                buf[idx] ^= 0x01;
++                assert_ne!(
++                    h1, h_changed,
++                    "bit flip at {pos} in {start}..{end} must change fingerprint"
++                );
++            }
++        }
++    }
++}
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs w/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
-index b4998dc032b142394a1e075c69627e636bd02864..b7bcaedac8366e4446bb50e1f0461f8f44791bcf 100644
+index b4998dc032b142394a1e075c69627e636bd02864..94a76c40b5d80dfe8a25c9cf4951e0a7acd03276 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs
-@@ -181,6 +181,12 @@ impl RtHeap {
+@@ -145,6 +145,8 @@ pub struct RtHeap {
+     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it,
+     /// or a resource of it, syncs; `None` for any other.
+     copied: Option<Arc<super::copied::Copied>>,
++    /// The zero-copy tracked dma-buf it lies over (`super::dma_watch`), if any.
++    dma_watch: Option<Arc<super::dma_watch::TrackedDmaBuf>>,
+     /// The deallocator of a heap over the host's memory that lies in a known block, which runs
+     /// as the heap goes; `None` for any other (one over rt's import of the pages runs it from the
+     /// import's release: the module's docs, "Its deallocator"). Behind a lock, as the heap is
+@@ -181,6 +183,17 @@ impl RtHeap {
          self.copied.as_ref()
      }
  
++    /// The zero-copy tracked dma-buf it lies over, if any (`super::dma_watch`).
++    pub(super) fn dma_watch(&self) -> Option<&Arc<super::dma_watch::TrackedDmaBuf>> {
++        self.dma_watch.as_ref()
++    }
++
 +    /// Its exact byte range within its block (and within `copied`, whose first byte is the
 +    /// block's first byte).
 +    pub(super) fn block_range(&self) -> std::ops::Range<u64> {
@@ -2378,7 +3512,26 @@ index b4998dc032b142394a1e075c69627e636bd02864..b7bcaedac8366e4446bb50e1f0461f8f
      /// The number of the block it is a range of, which `useHeap:` keeps.
      pub fn block_id(&self) -> rt::BlockId {
          self.block.id
-@@ -574,7 +580,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+@@ -359,8 +372,9 @@ pub fn over_host_memory(
+             (block, offset, address, None)
+         }
+     };
+-    // A copy just made is the heap's to hold from here (`super::copied::Fresh`).
++    // A copy or tracked dma-buf just made is the heap's to hold from here.
+     let _fresh = super::copied::Fresh(block.id);
++    let _fresh_dma = super::dma_watch::Fresh(block.id);
+     if read_only && !super::copied::drops(block.id) {
+         buffer::read_only(SEL);
+     }
+@@ -400,6 +414,7 @@ fn heap(
+         device: device.clone_ref(),
+         purgeable: texture::purgeable_state(),
+         copied: super::copied::of(block.id),
++        dma_watch: super::dma_watch::of(block.id),
+         block,
+         deallocator: Mutex::new(deallocator),
+     })
+@@ -574,7 +589,7 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
                  false => ((self.options, FIELDS), self.copied.as_ref()),
              };
              let made = |shape: &diag::Shape| Made::new(Call::InHeap, shape);
@@ -2387,7 +3540,7 @@ index b4998dc032b142394a1e075c69627e636bd02864..b7bcaedac8366e4446bb50e1f0461f8f
                  &self.device,
                  SEL,
                  &desc,
-@@ -582,7 +588,14 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+@@ -582,7 +597,14 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
                  over,
                  made,
                  copied,
@@ -2403,6 +3556,37 @@ index b4998dc032b142394a1e075c69627e636bd02864..b7bcaedac8366e4446bb50e1f0461f8f
          });
          crate::recorder::rec_done!(recorded_call, recorded_answer);
          recorded_answer
+@@ -608,10 +630,14 @@ impl Heap<RtPlatform> for RtObj<RtHeap> {
+         (self.options >> 4) & 0xf
+     }
+ 
+-    /// The copy of host pages it lies over (`super::copied`), where it lies over one.
++    /// The copy of host pages (`super::copied`) or tracked dma-buf (`super::dma_watch`) it lies
++    /// over, where it lies over one.
+     fn escaped_copy(&self) -> Option<crate::core::platform::command::EscapedCopy> {
+-        let copied = self.copied.as_ref()?;
+-        Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy)
++        if let Some(copied) = self.copied.as_ref() {
++            return Some(Arc::clone(copied) as crate::core::platform::command::EscapedCopy);
++        }
++        let dma = self.dma_watch.as_ref()?;
++        Some(Arc::clone(dma) as crate::core::platform::command::EscapedCopy)
+     }
+ }
+ 
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/render.rs w/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+index 15f7f737fd4381d9f9e24b67afaf5598d391e44f..5b3ae0be3ae5fc185214e8e744d34e06bc63f3d5 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/render.rs
+@@ -1091,7 +1091,7 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
+ /// textures are noted as they bind ([`Kept::used`]), its pass's attachments at its making
+ /// ([`super::PassFields::note_copies`]).
+ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+-    if !super::copied::any() {
++    if !super::copied::any_tracked() {
+         return;
+     }
+     match cmd {
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs w/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
 index c6f580b38d4c59dc0276d7805a0e8ccd854a147f..50ee1e64a812894fdd8c619f484e8c773c6dc34e 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
@@ -2592,20 +3776,23 @@ index 5e2eb41fb1e644af6c4068ca2bba1945c7d59c10..6be7e1ded2071f31d502a6b455cc931e
              };
              // SAFETY: the command's out pointers, `formats` of `*count` entries where given.
 diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs w/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..f17519b3f2a63e6187616803b49630f4fb111e76 100644
+index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..2c0c86c1cce1d909a162013c1a1a8c40156c89f4 100644
 --- i/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
 +++ w/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-@@ -305,6 +305,9 @@ pub struct RtTexture {
+@@ -305,6 +305,12 @@ pub struct RtTexture {
      /// The copy of host pages it lies over, a buffer's or a heap's, and a view's of one
      /// (`super::copied`); unset for any other.
      copied: OnceLock<Arc<Copied>>,
 +    /// The byte range within `copied` this texture's texels span (single-plane buffer textures and
 +    /// their views); unset falls back to syncing the whole copy.
 +    copied_range: OnceLock<Range<u64>>,
++    /// Lightweight host-write fingerprint watch when this texture lies over a zero-copy tracked
++    /// Android dma-buf (`super::dma_watch`); propagated to views.
++    over_watch: OnceLock<Arc<super::dma_watch::OverWatch>>,
      /// The buffer it lies over and which bytes of it, and a view's of one: what the recorder
      /// writes for it ([`crate::recorder`]); unset for any other.
      over: OnceLock<(Weak<RtBuffer>, Range<u64>)>,
-@@ -455,6 +458,17 @@ impl RtTexture {
+@@ -455,6 +461,17 @@ impl RtTexture {
          self.copied.get()
      }
  
@@ -2623,31 +3810,51 @@ index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..f17519b3f2a63e6187616803b49630f4
      /// Whether a shader can write it, bound to a slot: of shader-write or shader-atomic usage,
      /// which `Unknown` answers too (the module's docs, "Answers"). rt makes a texture of no
      /// such usage with no storage usage, so no shader writes it (`super::copied`'s docs).
-@@ -629,6 +643,7 @@ impl RtObj<RtTexture> {
+@@ -484,6 +501,16 @@ impl RtTexture {
+         let _ = self.over.set((buffer, bytes));
+     }
+ 
++    /// Attaches a tracked dma-buf over-texture host-write watch (`super::dma_watch`).
++    pub(super) fn set_over_watch(&self, watch: Arc<super::dma_watch::OverWatch>) {
++        let _ = self.over_watch.set(watch);
++    }
++
++    /// The tracked dma-buf over-texture watch for this texture or view, if any.
++    pub(super) fn over_watch(&self) -> Option<&Arc<super::dma_watch::OverWatch>> {
++        self.over_watch.get()
++    }
++
+     /// The host's read-back (`reims_vgpu`'s `ApiPlatform::read_pixels`): the whole of level 0 and
+     /// slice 0 into `dst`, rows `bytes_per_row` apart, through rt's `getBytes:`. Where rt refuses
+     /// it (a Private texture among them), `dst` is left as it was, counted under rt's kind.
+@@ -629,6 +656,8 @@ impl RtObj<RtTexture> {
              made: Made::view(&self.made, format_raw, first),
              tiled: self.tiled.clone(),
              copied: self.copied.clone(),
 +            copied_range: self.copied_range.clone(),
++            over_watch: self.over_watch.clone(),
              over: self.over.clone(),
              held: match self.held.get() {
                  Some(buffer) => OnceLock::from(buffer.clone_ref()),
-@@ -980,6 +995,7 @@ fn answered(
+@@ -980,6 +1009,8 @@ fn answered(
          made: diag(&shape),
          tiled: OnceLock::new(),
          copied: OnceLock::new(),
 +        copied_range: OnceLock::new(),
++        over_watch: OnceLock::new(),
          over: OnceLock::new(),
          held: OnceLock::new(),
      })
-@@ -1046,6 +1062,7 @@ pub(super) fn drawable(
+@@ -1046,6 +1077,8 @@ pub(super) fn drawable(
          made,
          tiled: OnceLock::new(),
          copied: OnceLock::new(),
 +        copied_range: OnceLock::new(),
++        over_watch: OnceLock::new(),
          over: OnceLock::new(),
          held: OnceLock::new(),
      });
-@@ -1053,18 +1070,24 @@ pub(super) fn drawable(
+@@ -1053,18 +1086,24 @@ pub(super) fn drawable(
      drawable
  }
  

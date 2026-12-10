@@ -426,8 +426,12 @@ func pruneLaunchdDoc(doc map[string]any) {
 }
 
 // iDroid's own daemons, which launchd takes from the job cache like the firmware's: the app
-// installer (guest/installer; the app puts its program into the root at every boot).
-const installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+// installer (guest/installer) and virtual camera CMIO extension (guest/camera); the app puts
+// their programs into the root at every boot.
+const (
+	installerJobKey = "/System/Library/LaunchDaemons/dev.idroid.installd.plist"
+	cameraJobKey    = "/System/Library/LaunchDaemons/dev.idroid.camera.plist"
+)
 
 func installerJob() map[string]any {
 	return map[string]any{
@@ -437,6 +441,27 @@ func installerJob() map[string]any {
 		"RunAtLoad":        true,
 		"KeepAlive":        true,
 		"ProcessType":      "Background",
+	}
+}
+
+func cameraJob() map[string]any {
+	return map[string]any{
+		"Label":               "dev.idroid.camera",
+		"ProgramArguments":    []any{"/Library/SystemExtensions/iDroidCamera.appex/iDroidCamera"},
+		"UserName":            "mobile",
+		"ProcessType":         "Adaptive",
+		"EnablePressuredExit": true,
+		"EnableTransactions":  true,
+		"MachServices": map[string]any{
+			"dev.idroid.camera.cmio": true,
+		},
+		"LaunchEvents": map[string]any{
+			"com.apple.cmio.registerassistantservice.system-extensions.matching": map[string]any{
+				"dev.idroid.camera.extension.discovery": map[string]any{
+					"CMIOExtensionBundleIdentifier": "dev.idroid.camera",
+				},
+			},
+		},
 	}
 }
 
@@ -460,11 +485,20 @@ func ensureOwnJobs(root string) error {
 	if !ok {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
-	want := installerJob()
-	if reflect.DeepEqual(lds[installerJobKey], want) {
+	wantInstaller := installerJob()
+	wantCamera := cameraJob()
+	changed := false
+	if !reflect.DeepEqual(lds[installerJobKey], wantInstaller) {
+		lds[installerJobKey] = wantInstaller
+		changed = true
+	}
+	if !reflect.DeepEqual(lds[cameraJobKey], wantCamera) {
+		lds[cameraJobKey] = wantCamera
+		changed = true
+	}
+	if !changed {
 		return nil
 	}
-	lds[installerJobKey] = want
 	out, err := plist.Marshal(doc, plist.BinaryFormat)
 	if err != nil {
 		return fmt.Errorf("marshal launchd.plist: %w", err)

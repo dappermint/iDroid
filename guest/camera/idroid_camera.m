@@ -95,7 +95,18 @@ static BOOL send_cam_ctrl(int fd, uint32_t cmd, uint32_t camera_id, uint32_t w, 
 static uint64_t host_time_ns(void) {
   static mach_timebase_info_data_t tb;
   if (tb.denom == 0) mach_timebase_info(&tb);
-  return (mach_absolute_time() * tb.numer) / tb.denom;
+  return (uint64_t)(((__uint128_t)mach_absolute_time() * tb.numer) / tb.denom);
+}
+
+static BOOL valid_frame_header(const struct CamFrameHdr *hdr) {
+  if (hdr->magic != kCamFrameMagic || hdr->payload_size == 0 || hdr->payload_size > kCamMaxPayload ||
+      hdr->width == 0 || hdr->height == 0 || (hdr->width & 1u) != 0 || (hdr->height & 1u) != 0 ||
+      hdr->y_stride < hdr->width) {
+    return NO;
+  }
+  const uint64_t minPayload =
+      (uint64_t)hdr->y_stride * hdr->height + (uint64_t)hdr->y_stride * (hdr->height / 2u);
+  return hdr->payload_size >= minPayload;
 }
 
 static CVPixelBufferPoolRef create_nv12_surface_pool(uint32_t width, uint32_t height) {
@@ -104,6 +115,7 @@ static CVPixelBufferPoolRef create_nv12_surface_pool(uint32_t width, uint32_t he
     (NSString *)kCVPixelBufferWidthKey : @(width),
     (NSString *)kCVPixelBufferHeightKey : @(height),
     (NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+    (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
   };
   NSDictionary *poolAttrs = @{
     (NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @4,
@@ -115,14 +127,28 @@ static CVPixelBufferPoolRef create_nv12_surface_pool(uint32_t width, uint32_t he
   return pool;
 }
 
+static void attach_nv12_color_space(CVPixelBufferRef pb, uint32_t height) {
+  CFStringRef matrix = height >= 720 ? kCVImageBufferYCbCrMatrix_ITU_R_709_2
+                                     : kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+  CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, matrix, kCVAttachmentMode_ShouldPropagate);
+}
+
 static BOOL copy_nv12_into_pixel_buffer(const uint8_t *nv12, uint32_t width, uint32_t height, uint32_t y_stride,
                                         CVPixelBufferRef pb) {
+  if (CVPixelBufferGetPlaneCount(pb) < 2) return NO;
   if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) return NO;
   uint8_t *dstY = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
   size_t dstYStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+  size_t dstYHeight = CVPixelBufferGetHeightOfPlane(pb, 0);
   uint8_t *dstUV = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
   size_t dstUVStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-  if (!dstY || !dstUV) {
+  size_t dstUVHeight = CVPixelBufferGetHeightOfPlane(pb, 1);
+  uint32_t uvH = height / 2u;
+  if (!dstY || !dstUV || dstYStride < width || dstUVStride < width || dstYHeight < height || dstUVHeight < uvH) {
     CVPixelBufferUnlockBaseAddress(pb, 0);
     return NO;
   }
@@ -131,7 +157,6 @@ static BOOL copy_nv12_into_pixel_buffer(const uint8_t *nv12, uint32_t width, uin
     memcpy(dstY + r * dstYStride, srcY + (size_t)r * y_stride, width);
   }
   const uint8_t *srcUV = nv12 + (size_t)y_stride * height;
-  uint32_t uvH = height / 2;
   for (uint32_t r = 0; r < uvH; ++r) {
     memcpy(dstUV + r * dstUVStride, srcUV + (size_t)r * y_stride, width);
   }
@@ -216,7 +241,10 @@ static BOOL copy_nv12_into_pixel_buffer(const uint8_t *nv12, uint32_t width, uin
                                                                     error:(NSError *_Nullable *)outError {
   CMIOExtensionStreamProperties *props = [CMIOExtensionStreamProperties streamPropertiesWithDictionary:@{}];
   if ([properties containsObject:CMIOExtensionPropertyStreamActiveFormatIndex]) {
-    props.activeFormatIndex = @(_activeFormatIndex);
+    pthread_mutex_lock(&_lock);
+    NSUInteger activeIdx = _activeFormatIndex;
+    pthread_mutex_unlock(&_lock);
+    props.activeFormatIndex = @(activeIdx);
   }
   if ([properties containsObject:CMIOExtensionPropertyStreamFrameDuration]) {
     NSDictionary *d = CFBridgingRelease(CMTimeCopyAsDictionary(CMTimeMake(1, 30), kCFAllocatorDefault));
@@ -232,14 +260,18 @@ static BOOL copy_nv12_into_pixel_buffer(const uint8_t *nv12, uint32_t width, uin
 - (BOOL)setStreamProperties:(CMIOExtensionStreamProperties *)streamProperties error:(NSError *_Nullable *)outError {
   if (streamProperties.activeFormatIndex != nil) {
     NSUInteger idx = streamProperties.activeFormatIndex.unsignedIntegerValue;
-    if (idx < _formats.count) {
-      pthread_mutex_lock(&_lock);
-      _activeFormatIndex = idx;
-      if (_streaming && _fd >= 0) {
-        send_cam_ctrl(_fd, kCamCmdSwitch, _cameraID, _widths[idx], _heights[idx]);
+    if (idx >= _formats.count) {
+      if (outError) {
+        *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
       }
-      pthread_mutex_unlock(&_lock);
+      return NO;
     }
+    pthread_mutex_lock(&_lock);
+    _activeFormatIndex = idx;
+    if (_streaming && _fd >= 0) {
+      send_cam_ctrl(_fd, kCamCmdSwitch, _cameraID, _widths[idx], _heights[idx]);
+    }
+    pthread_mutex_unlock(&_lock);
   }
   return YES;
 }
@@ -249,8 +281,10 @@ static BOOL copy_nv12_into_pixel_buffer(const uint8_t *nv12, uint32_t width, uin
 }
 
 static void *stream_reader_entry(void *ctx) {
-  IDroidCameraStreamSource *self = (__bridge IDroidCameraStreamSource *)ctx;
-  [self readerLoop];
+  @autoreleasepool {
+    IDroidCameraStreamSource *self = (IDroidCameraStreamSource *)CFBridgingRelease(ctx);
+    [self readerLoop];
+  }
   return NULL;
 }
 
@@ -263,69 +297,79 @@ static void *stream_reader_entry(void *ctx) {
   BOOL firstFrame = YES;
 
   while (YES) {
-    pthread_mutex_lock(&_lock);
-    BOOL running = _streaming;
-    int fd = _fd;
-    pthread_mutex_unlock(&_lock);
-    if (!running || fd < 0) break;
+    @autoreleasepool {
+      pthread_mutex_lock(&_lock);
+      BOOL running = _streaming;
+      int fd = _fd;
+      pthread_mutex_unlock(&_lock);
+      if (!running || fd < 0) break;
 
-    struct CamFrameHdr hdr;
-    if (!read_all(fd, &hdr, sizeof hdr)) break;
-    if (hdr.magic != kCamFrameMagic || hdr.payload_size == 0 || hdr.payload_size > kCamMaxPayload ||
-        hdr.width == 0 || hdr.height == 0 || (hdr.width & 1) || (hdr.height & 1) ||
-        hdr.y_stride < hdr.width) {
-      os_log_error(gCamLog, "bad frame header magic=%#x %ux%u size=%u", hdr.magic, hdr.width, hdr.height,
-                   hdr.payload_size);
-      break;
-    }
-    const size_t minPayload = (size_t)hdr.y_stride * hdr.height + (size_t)hdr.y_stride * (hdr.height / 2);
-    if (hdr.payload_size < minPayload) break;
-    if (hdr.payload_size > payloadCap) {
-      uint8_t *nb = (uint8_t *)realloc(payload, hdr.payload_size);
-      if (!nb) break;
-      payload = nb;
-      payloadCap = hdr.payload_size;
-    }
-    if (!read_all(fd, payload, hdr.payload_size)) break;
-
-    if (!pool || poolW != hdr.width || poolH != hdr.height) {
-      if (pool) CFRelease(pool);
-      if (fmtDesc) CFRelease(fmtDesc);
-      fmtDesc = NULL;
-      pool = create_nv12_surface_pool(hdr.width, hdr.height);
-      poolW = hdr.width;
-      poolH = hdr.height;
-      if (!pool) continue;
-    }
-
-    CVPixelBufferRef pb = NULL;
-    if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess || !pb) continue;
-    if (!copy_nv12_into_pixel_buffer(payload, hdr.width, hdr.height, hdr.y_stride, pb)) {
-      CFRelease(pb);
-      continue;
-    }
-    if (!fmtDesc) {
-      CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmtDesc);
-    }
-    if (fmtDesc) {
-      CMSampleTimingInfo timing = {
-          .duration = CMTimeMake(1, 30),
-          .presentationTimeStamp = CMClockGetTime(CMClockGetHostTimeClock()),
-          .decodeTimeStamp = kCMTimeInvalid,
-      };
-      CMSampleBufferRef sbuf = NULL;
-      if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fmtDesc, &timing, &sbuf) ==
-              noErr &&
-          sbuf) {
-        CMIOExtensionStreamDiscontinuityFlags disc =
-            firstFrame ? CMIOExtensionStreamDiscontinuityFlagTime : CMIOExtensionStreamDiscontinuityFlagNone;
-        firstFrame = NO;
-        [self.stream sendSampleBuffer:sbuf discontinuity:disc hostTimeInNanoseconds:host_time_ns()];
-        CFRelease(sbuf);
+      struct CamFrameHdr hdr;
+      if (!read_all(fd, &hdr, sizeof hdr)) break;
+      if (!valid_frame_header(&hdr)) {
+        os_log_error(gCamLog, "bad frame header magic=%#x %ux%u stride=%u size=%u", hdr.magic, hdr.width, hdr.height,
+                     hdr.y_stride, hdr.payload_size);
+        break;
       }
+      if (hdr.payload_size > payloadCap) {
+        uint8_t *nb = (uint8_t *)realloc(payload, hdr.payload_size);
+        if (!nb) break;
+        payload = nb;
+        payloadCap = hdr.payload_size;
+      }
+      if (!read_all(fd, payload, hdr.payload_size)) break;
+
+      if (!pool || poolW != hdr.width || poolH != hdr.height) {
+        if (pool) CFRelease(pool);
+        if (fmtDesc) CFRelease(fmtDesc);
+        fmtDesc = NULL;
+        pool = create_nv12_surface_pool(hdr.width, hdr.height);
+        poolW = hdr.width;
+        poolH = hdr.height;
+        if (!pool) continue;
+      }
+
+      CVPixelBufferRef pb = NULL;
+      if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb) != kCVReturnSuccess || !pb) continue;
+      if (!copy_nv12_into_pixel_buffer(payload, hdr.width, hdr.height, hdr.y_stride, pb)) {
+        CFRelease(pb);
+        continue;
+      }
+      attach_nv12_color_space(pb, hdr.height);
+      if (!fmtDesc) {
+        CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &fmtDesc);
+      }
+      if (fmtDesc) {
+        CMSampleTimingInfo timing = {
+            .duration = CMTimeMake(1, 30),
+            .presentationTimeStamp = CMClockGetTime(CMClockGetHostTimeClock()),
+            .decodeTimeStamp = kCMTimeInvalid,
+        };
+        CMSampleBufferRef sbuf = NULL;
+        if (CMSampleBufferCreateForImageBuffer(kCFAllocatorDefault, pb, true, NULL, NULL, fmtDesc, &timing, &sbuf) ==
+                noErr &&
+            sbuf) {
+          CMIOExtensionStreamDiscontinuityFlags disc =
+              firstFrame ? CMIOExtensionStreamDiscontinuityFlagTime : CMIOExtensionStreamDiscontinuityFlagNone;
+          firstFrame = NO;
+          [self.stream sendSampleBuffer:sbuf discontinuity:disc hostTimeInNanoseconds:host_time_ns()];
+          CFRelease(sbuf);
+        }
+      }
+      CFRelease(pb);
     }
-    CFRelease(pb);
   }
+
+  // If the stream ended unexpectedly (host EOF/error), clear live state so a later startStream can reopen cleanly.
+  int closeFd = -1;
+  pthread_mutex_lock(&_lock);
+  if (_streaming) {
+    _streaming = NO;
+    closeFd = _fd;
+    _fd = -1;
+  }
+  pthread_mutex_unlock(&_lock);
+  if (closeFd >= 0) close(closeFd);
 
   free(payload);
   if (fmtDesc) CFRelease(fmtDesc);
@@ -333,6 +377,17 @@ static void *stream_reader_entry(void *ctx) {
 }
 
 - (BOOL)startStreamAndReturnError:(NSError *_Nullable *)outError {
+  pthread_mutex_lock(&_lock);
+  if (_streaming) {
+    pthread_mutex_unlock(&_lock);
+    return YES;
+  }
+  BOOL joinOld = _readerStarted;
+  _readerStarted = NO;
+  pthread_t oldTh = _readerThread;
+  pthread_mutex_unlock(&_lock);
+  if (joinOld) pthread_join(oldTh, NULL);
+
   pthread_mutex_lock(&_lock);
   if (_streaming) {
     pthread_mutex_unlock(&_lock);
@@ -360,11 +415,16 @@ static void *stream_reader_entry(void *ctx) {
   }
   _fd = fd;
   _streaming = YES;
-  if (pthread_create(&_readerThread, NULL, stream_reader_entry, (__bridge void *)self) != 0) {
+  void *retainedSelf = (__bridge_retained void *)self;
+  if (pthread_create(&_readerThread, NULL, stream_reader_entry, retainedSelf) != 0) {
+    CFRelease(retainedSelf);
     close(_fd);
     _fd = -1;
     _streaming = NO;
     pthread_mutex_unlock(&_lock);
+    if (outError) {
+      *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:EAGAIN userInfo:nil];
+    }
     return NO;
   }
   _readerStarted = YES;
@@ -545,8 +605,9 @@ static int run_self_test(uint32_t camera_id, int want_frames) {
   for (; received < want_frames; ++received) {
     struct CamFrameHdr hdr;
     if (!read_all(fd, &hdr, sizeof hdr)) break;
-    if (hdr.magic != kCamFrameMagic || hdr.payload_size == 0 || hdr.payload_size > kCamMaxPayload) {
-      fprintf(stderr, "iDroidCamera: bad frame header magic=%#x size=%u\n", hdr.magic, hdr.payload_size);
+    if (!valid_frame_header(&hdr)) {
+      fprintf(stderr, "iDroidCamera: bad frame header magic=%#x %ux%u stride=%u size=%u\n", hdr.magic, hdr.width,
+              hdr.height, hdr.y_stride, hdr.payload_size);
       break;
     }
     if (hdr.payload_size > payloadCap) {

@@ -44,6 +44,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/dma-heap.h>
 #include <linux/futex.h>
 #include <linux/memfd.h>
 #include <poll.h>
@@ -54,6 +55,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -303,8 +305,22 @@ struct EventPort {
   uint64_t value = 0;        // the event's value as the display's listen queue told it
 };
 
+// Ref-counted owner of a client's shared-memory fast-path page so cross-client
+// drain_all_doorbells() can safely read pending doorbell slots without holding Host::lock_
+// or Client::client_lock, even while a client concurrently detaches.
+struct HostShm {
+  gpulink::ClientShm* ptr = nullptr;
+  int fd = -1;
+  std::string name;
+  HostShm(gpulink::ClientShm* p, int f, std::string n) : ptr(p), fd(f), name(std::move(n)) {}
+  ~HostShm() {
+    if (ptr) munmap(ptr, gpulink::kClientShmSize);
+    if (fd >= 0) close(fd);
+  }
+};
+
 // A guest process's client: its context, its blocks and its queues.
-// Lock order: lock_ -> client_lock. bell_consume_lock never nests with lock_ or client_lock.
+// Lock order: bell_drain_lock_ -> shms_lock_ (independent of lock_ -> client_lock).
 struct Client {
   uint64_t id = 0;
   uint64_t key = 0;
@@ -322,11 +338,10 @@ struct Client {
   std::vector<Queue> queues;  // (client_lock)
   uint64_t creating_queue = 0;
   uint64_t wakes = 0;  // (client_lock)
-  // Per-client shared-memory fast-path page (wake word + doorbell ring).
-  std::mutex bell_consume_lock;
+  // Per-client shared-memory fast-path page (wake word + timestamped doorbell ring).
   std::atomic<bool> bell_stop{false};
   std::thread bell_thread;
-  int shm_fd = -1;
+  std::shared_ptr<HostShm> host_shm;  // protected by client_lock; kept alive until ~Client
   std::atomic<gpulink::ClientShm*> shm{nullptr};
   // A second's command buffers, for the log: how many completed, and the GPU's time for them.
   uint64_t gpu_buffers = 0, gpu_ns = 0, gpu_longest_ns = 0, gpu_first_ns = 0, gpu_last_ns = 0;
@@ -338,9 +353,6 @@ struct Client {
 
   ~Client() {
     if (bell_thread.joinable()) bell_thread.join();
-    if (gpulink::ClientShm* s = shm.load(std::memory_order_relaxed))
-      munmap(s, gpulink::kClientShmSize);
-    if (shm_fd >= 0) close(shm_fd);
   }
 };
 
@@ -375,15 +387,20 @@ class Host {
       }
     }
     {
-      // Non-fatal probe of Android dma_heap availability for diagnostics.
-      // Sparse 1 GiB region/surface RAM cannot be eagerly allocated via dma_heap (it wires all
-      // physical pages up front), so dma_heap is only suitable for per-block allocations if accessible.
-      const int heap_fd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
-      if (heap_fd >= 0) {
-        VERBOSE("dma_heap: /dev/dma_heap/system is accessible");
-        close(heap_fd);
+      // Open Android /dev/dma_heap/system once for per-block zero-copy guest allocations
+      // (kRgfxAccelMethodAlloc <= kMaxDmaBufBlockBytes). Sparse 1 GiB region/surface RAM is
+      // never eagerly allocated from dma_heap; only individual on-demand blocks are, and each
+      // falls back to region_fd_ if dma_heap is disabled, unavailable, or refuses an allocation.
+      const char* disable = getenv("IDROID_DISABLE_DMABUF");
+      if (disable && strcmp(disable, "1") == 0) {
+        VERBOSE("dma_heap: disabled via IDROID_DISABLE_DMABUF=1");
       } else {
-        VERBOSE("dma_heap: /dev/dma_heap/system unavailable (errno %d: %s)", errno, strerror(errno));
+        dma_heap_fd_ = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+        if (dma_heap_fd_ >= 0) {
+          VERBOSE("dma_heap: /dev/dma_heap/system is accessible (per-block zero-copy enabled)");
+        } else {
+          VERBOSE("dma_heap: /dev/dma_heap/system unavailable (errno %d: %s)", errno, strerror(errno));
+        }
       }
     }
     RvgGraphicsCallbacks cb = {};
@@ -488,6 +505,7 @@ class Host {
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
+      bool close_pass_fd = false;
       switch (rq.op) {
         case gpulink::kHello: {
           Record r = {};
@@ -573,7 +591,7 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out, &pass_fd, &close_pass_fd);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -585,7 +603,9 @@ class Host {
       answer.resize(sizeof rp + struct_out.size());
       memcpy(answer.data(), &rp, sizeof rp);
       if (!struct_out.empty()) memcpy(answer.data() + sizeof rp, struct_out.data(), struct_out.size());
-      if (!send_packet(fd, answer, pass_fd)) break;
+      const bool sent = send_packet(fd, answer, pass_fd);
+      if (close_pass_fd && pass_fd >= 0) close(pass_fd);
+      if (!sent) break;
     }
     if (client) detach(client);
     close(fd);
@@ -808,13 +828,26 @@ class Host {
             say("a broken record on the control completion ring (type %u, size %u)", h.type, h.size);
             abort();
           }
+          if (h.type == RGFX_MSG_PAD || h.size < sizeof h) {
+            consumed_ += h.size;
+            store64(ring0_complete() + kConsumer, consumed_);
+            continue;
+          }
+          // Fast stack path for present completion answers (avoids per-frame heap allocation).
+          if (h.type == RGFX_EVT_COMPLETE && h.size >= sizeof(RgfxComplete)) {
+            RgfxComplete complete = {};
+            memcpy(&complete, const_cast<uint8_t*>(rec), sizeof complete);
+            if (present_answered(complete.header.seqno, complete.status)) {
+              consumed_ += h.size;
+              store64(ring0_complete() + kConsumer, consumed_);
+              continue;
+            }
+          }
           std::vector<uint8_t> bytes(h.size);
           memcpy(bytes.data(), const_cast<uint8_t*>(rec), h.size);
           consumed_ += h.size;
           store64(ring0_complete() + kConsumer, consumed_);
-          if (h.type == RGFX_MSG_PAD || h.size < sizeof h) continue;
           memcpy(&h, bytes.data(), sizeof h);
-          if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
           if (it != waiters_.end() && it->second.type == h.type) {
@@ -835,7 +868,6 @@ class Host {
         for (Queue& q : c->queues) {
           volatile uint8_t* complete = region_ + q.create.complete_offset;
           uint64_t producer = load64(complete + kProducer);
-          if (g_verbose) note_posted(*c, q);
           if (producer == q.last_producer) continue;
           any_cb_completed |= note_completed(*c, q, complete, producer);
           q.last_producer = producer;
@@ -844,6 +876,7 @@ class Host {
             client_woke = true;
           }
         }
+        // Wake waiting guest completion threads BEFORE running -v submit-ring diagnostics.
         if (client_woke) {
           if (gpulink::ClientShm* s = c->shm.load(std::memory_order_acquire)) {
             s->wakes.store(c->wakes, std::memory_order_release);
@@ -851,6 +884,9 @@ class Host {
             futex_wake_all(&s->wake_seq);
           }
           c->client_changed.notify_all();
+        }
+        if (g_verbose) {
+          for (Queue& q : c->queues) note_posted(*c, q);
         }
       }
       if (any_cb_completed && surface_waiters_.load(std::memory_order_acquire) > 0)
@@ -1042,51 +1078,79 @@ class Host {
     return it->second.get();
   }
 
-  // Drains any ring ids queued in the client's shared-memory doorbell ring.
-  // Safe to call concurrently from the doorbell thread and QueueDestroy/Free/Doorbell/detach.
-  void drain_doorbells(Client& c) {
-    gpulink::ClientShm* s = c.shm.load(std::memory_order_acquire);
-    if (!s) return;
-    std::lock_guard<std::mutex> hold(c.bell_consume_lock);
-    uint32_t cons = s->bell_cons.load(std::memory_order_relaxed);
-    uint32_t prod = s->bell_prod.load(std::memory_order_acquire);
-    while (cons != prod) {
-      const uint32_t ring_id = s->bell_ring[cons & gpulink::kDoorbellRingMask];
-      cons++;
-      s->bell_cons.store(cons, std::memory_order_release);
-      if (ring_id != RGFX_CONTROL_RING_ID) {
-        if (g_trace) say("bell-shm %s: %u at %.2f", c.name.c_str(), ring_id, trace_now_ms());
-        write_reg(RGFX_REG_DOORBELL, ring_id);
+  // Drains all pending shared-memory doorbells across EVERY active client in strict ascending
+  // CLOCK_MONOTONIC timestamp order (FIFO per client on ties), serialized by bell_drain_lock_.
+  // Prevents both same-client (doorbell vs kPresent/kEventWait/kSurfaceLock) and cross-client
+  // (app render doorbell vs backboardd composite doorbell) causal races.
+  // Must NOT be called with lock_, client_lock, surface_lock_, or present_lock_ held.
+  void drain_all_doorbells() {
+    if (active_shms_count_.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> drain_hold(bell_drain_lock_);
+    {
+      std::lock_guard<std::mutex> hold(shms_lock_);
+      bool any = false;
+      for (const auto& s : active_shms_) {
+        const gpulink::ClientShm* p = s->ptr;
+        if (p->bell_cons.load(std::memory_order_relaxed) != p->bell_prod.load(std::memory_order_acquire)) {
+          any = true;
+          break;
+        }
       }
-      if (cons == prod) prod = s->bell_prod.load(std::memory_order_acquire);
+      if (!any) return;
+      drain_scratch_ = active_shms_;
     }
+    for (;;) {
+      HostShm* best = nullptr;
+      uint32_t best_cons = 0;
+      uint64_t best_ts = UINT64_MAX;
+      uint32_t best_ring = 0;
+      for (const auto& s : drain_scratch_) {
+        gpulink::ClientShm* p = s->ptr;
+        const uint32_t cons = p->bell_cons.load(std::memory_order_relaxed);
+        const uint32_t prod = p->bell_prod.load(std::memory_order_acquire);
+        if (cons == prod) continue;
+        const gpulink::DoorbellSlot slot = p->bell_ring[cons & gpulink::kDoorbellRingMask];
+        if (!best || slot.ts_ns < best_ts) {
+          best = s.get();
+          best_cons = cons;
+          best_ts = slot.ts_ns;
+          best_ring = slot.ring_id;
+        }
+      }
+      if (!best) break;
+      best->ptr->bell_cons.store(best_cons + 1, std::memory_order_release);
+      if (best_ring != RGFX_CONTROL_RING_ID) {
+        if (g_trace) say("bell-shm %s: %u at %.2f", best->name.c_str(), best_ring, trace_now_ms());
+        write_reg(RGFX_REG_DOORBELL, best_ring);
+      }
+    }
+    drain_scratch_.clear();
   }
 
-  void bell_loop(Client& c) {
-    gpulink::ClientShm* s = c.shm.load(std::memory_order_acquire);
-    if (!s) return;
+  void bell_loop(Client& c, std::shared_ptr<HostShm> host_shm) {
+    gpulink::ClientShm* s = host_shm->ptr;
     for (;;) {
-      drain_doorbells(c);
+      drain_all_doorbells();
       if (c.bell_stop.load(std::memory_order_acquire)) break;
       const uint32_t seq = s->bell_seq.load(std::memory_order_acquire);
       s->bell_sleeping.store(1, std::memory_order_relaxed);
       std::atomic_thread_fence(std::memory_order_seq_cst);
       if (c.bell_stop.load(std::memory_order_acquire) ||
-          s->bell_prod.load(std::memory_order_acquire) != s->bell_cons.load(std::memory_order_relaxed)) {
+          s->bell_prod.load(std::memory_order_acquire) != s->bell_cons.load(std::memory_order_acquire)) {
         s->bell_sleeping.store(0, std::memory_order_relaxed);
         continue;
       }
       futex_wait(&s->bell_seq, seq);
       s->bell_sleeping.store(0, std::memory_order_relaxed);
     }
-    drain_doorbells(c);
+    drain_all_doorbells();
   }
 
   int32_t open_client_shm(Client& c, int* out_fd) {
     std::lock_guard<std::mutex> hold(c.client_lock);
     if (c.closed.load(std::memory_order_acquire)) return kIOReturnNotOpen;
-    if (c.shm_fd >= 0) {
-      *out_fd = c.shm_fd;
+    if (c.host_shm) {
+      *out_fd = c.host_shm->fd;
       return kIOReturnSuccess;
     }
     int fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-shm", MFD_CLOEXEC));
@@ -1103,9 +1167,15 @@ class Host {
     auto* s = new (map) gpulink::ClientShm{};
     s->wakes.store(c.wakes, std::memory_order_release);
     s->closed.store(0, std::memory_order_release);
-    c.shm_fd = fd;
+    auto host_shm = std::make_shared<HostShm>(s, fd, c.name);
+    {
+      std::lock_guard<std::mutex> shold(shms_lock_);
+      active_shms_.push_back(host_shm);
+      active_shms_count_.store(static_cast<uint32_t>(active_shms_.size()), std::memory_order_release);
+    }
+    c.host_shm = host_shm;
     c.shm.store(s, std::memory_order_release);
-    c.bell_thread = std::thread([this, &c] { bell_loop(c); });
+    c.bell_thread = std::thread([this, &c, host_shm] { bell_loop(c, host_shm); });
     *out_fd = fd;
     return kIOReturnSuccess;
   }
@@ -1118,7 +1188,17 @@ class Host {
       futex_wake_all(&s->bell_seq);
     }
     if (c.bell_thread.joinable()) c.bell_thread.join();
-    drain_doorbells(c);
+    drain_all_doorbells();
+    std::shared_ptr<HostShm> mine;
+    {
+      std::lock_guard<std::mutex> chold(c.client_lock);
+      mine = c.host_shm;
+    }
+    if (mine) {
+      std::lock_guard<std::mutex> shold(shms_lock_);
+      active_shms_.erase(std::remove(active_shms_.begin(), active_shms_.end(), mine), active_shms_.end());
+      active_shms_count_.store(static_cast<uint32_t>(active_shms_.size()), std::memory_order_release);
+    }
   }
 
   // A connection of the client's ended: the client's close, at the first that does, and its
@@ -1207,10 +1287,44 @@ class Host {
     return false;
   }
 
-  // A block free again, reading zero from here: its pages given back to the system, or
-  // cleared where the kernel refuses that.
+  // Allocates a per-block zeroed dma-buf from /dev/dma_heap/system for zero-copy Vulkan import.
+  // Returns -1 when dma_heap is unavailable, disabled, past kMaxDmaBufBlockBytes, or refuses.
+  int alloc_dma_buf(uint64_t bytes) {
+    if (dma_heap_fd_ < 0 || bytes == 0 || bytes > kMaxDmaBufBlockBytes) return -1;
+    struct dma_heap_allocation_data alloc = {};
+    alloc.len = bytes;
+    alloc.fd_flags = O_RDWR | O_CLOEXEC;
+    alloc.heap_flags = 0;
+    int rc;
+    do rc = ioctl(dma_heap_fd_, DMA_HEAP_IOCTL_ALLOC, &alloc);
+    while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+      if (dma_buf_alloc_failures_.fetch_add(1, std::memory_order_relaxed) < 8)
+        say("dma_heap: alloc of %llu KiB failed (errno %d: %s), falling back to region memfd",
+            (unsigned long long)(bytes >> 10), errno, strerror(errno));
+      return -1;
+    }
+    return static_cast<int>(alloc.fd);
+  }
+
+  // A block free again, reading zero from here: if backed by a per-block Android dma-buf,
+  // unregister it, restore the region memfd mapping, and close the dma-buf fd; then drop
+  // backing pages so the range reads zero with zero leaked RSS.
   void give_block(uint64_t offset, uint64_t bytes) {
     uint8_t* at = const_cast<uint8_t*>(region_) + offset;
+    auto dit = dma_buf_blocks_.find(offset);
+    if (dit != dma_buf_blocks_.end()) {
+      const uint64_t dma_bytes = dit->second.bytes;
+      const int dma_fd = dit->second.fd;
+      rvg_android_unregister_dma_buf(at, dma_bytes);
+      if (mmap(at, dma_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, region_fd_,
+               static_cast<off_t>(offset)) == MAP_FAILED) {
+        say("dma_heap: failed to remap region_fd_ at %#llx (%llu bytes, errno %d)",
+            (unsigned long long)offset, (unsigned long long)dma_bytes, errno);
+      }
+      if (dma_fd >= 0) close(dma_fd);
+      dma_buf_blocks_.erase(dit);
+    }
     if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
     auto next = free_.lower_bound(offset);
     if (next != free_.end() && next->first == offset + bytes) {
@@ -1240,9 +1354,9 @@ class Host {
   // Stops watching the client's queue `obj_id` and posts its destroy, where it is one of its
   // queues (the kext's destroyQueueIfTracked).
   bool destroy_queue_if_tracked(Client& c, uint64_t obj_id) {
-    // Drain any queued shared-memory doorbells before destroying the queue so a ring id is
+    // Drain all pending shared-memory doorbells before destroying the queue so a ring id is
     // never rung after RGFX_CMD_OBJECT_DESTROY.
-    drain_doorbells(c);
+    drain_all_doorbells();
     {
       std::lock_guard<std::mutex> hold(c.client_lock);
       auto it = std::find_if(c.queues.begin(), c.queues.end(),
@@ -1258,14 +1372,15 @@ class Host {
   }
 
   int32_t call(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-               gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+               gpulink::Reply& rp, std::vector<uint8_t>& struct_out, int* pass_fd,
+               bool* close_pass_fd) {
     {
       std::lock_guard<std::mutex> hold(c.client_lock);
       if (c.closed.load(std::memory_order_acquire)) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out, pass_fd, close_pass_fd);
     const uint64_t took =
         g_verbose
             ? static_cast<uint64_t>(
@@ -1306,7 +1421,8 @@ class Host {
   }
 
   int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out, int* pass_fd,
+                   bool* close_pass_fd) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -1400,16 +1516,44 @@ class Host {
         if (size == 0 || size > size_ || (align & (align - 1)) != 0 || align > size_)
           return kIOReturnBadArgument;
         const uint64_t bytes = (size + kPage - 1) & ~(kPage - 1);
+        int dmabuf_fd = alloc_dma_buf(bytes);
         uint64_t offset = 0;
         uint32_t ctx = 0;
         {
           std::lock_guard<std::mutex> hold(lock_);
           std::lock_guard<std::mutex> chold(c.client_lock);
-          if (!c.has_context) return kIOReturnBadArgument;
+          if (!c.has_context) {
+            if (dmabuf_fd >= 0) close(dmabuf_fd);
+            return kIOReturnBadArgument;
+          }
           ctx = c.context;
           if (!take_block(bytes, align, &offset)) {
+            if (dmabuf_fd >= 0) close(dmabuf_fd);
             say("context %u: no room for a block of %llu bytes", ctx, (unsigned long long)bytes);
             return kIOReturnNoMemory;
+          }
+          if (dmabuf_fd >= 0) {
+            uint8_t* at = const_cast<uint8_t*>(region_) + offset;
+            (void)madvise(at, bytes, MADV_REMOVE);
+            void* mapped = mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmabuf_fd, 0);
+            if (mapped == at) {
+              int dup_fd = fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+              if (dup_fd >= 0 && rvg_android_register_dma_buf(at, bytes, dmabuf_fd)) {
+                dma_buf_blocks_[offset] = DmaBufBlock{bytes, dmabuf_fd};
+                *pass_fd = dup_fd;
+                *close_pass_fd = true;
+                dmabuf_fd = -1;
+                if (++dma_buf_allocs_ == 1)
+                  VERBOSE("dma_heap: zero-copy block active (%llu KiB at %#llx)",
+                          (unsigned long long)(bytes >> 10), (unsigned long long)offset);
+              } else {
+                if (dup_fd >= 0) close(dup_fd);
+                (void)mmap(at, bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, region_fd_,
+                           static_cast<off_t>(offset));
+                (void)madvise(at, bytes, MADV_REMOVE);
+              }
+            }
+            if (dmabuf_fd >= 0) close(dmabuf_fd);
           }
           c.blocks[offset] = bytes;
         }
@@ -1427,7 +1571,7 @@ class Host {
       }
       case kRgfxAccelMethodFree: {
         if (n_in != 1) return kIOReturnBadArgument;
-        drain_doorbells(c);
+        drain_all_doorbells();
         uint64_t bytes = 0;
         uint32_t ctx = 0;
         {
@@ -1523,6 +1667,7 @@ class Host {
         destroy_queue_if_tracked(c, in[0]);
         return kIOReturnSuccess;
       case kRgfxAccelMethodSubmit: {
+        drain_all_doorbells();
         // No flag: the deferred, shared and answered posts are features this kext's word lacks.
         if (n_in > 1 || (n_in == 1 && in[0] != 0) || n_out != 1) return kIOReturnBadArgument;
         const uint64_t size = rq.struct_in_size;
@@ -1602,6 +1747,7 @@ class Host {
         return kIOReturnSuccess;
       }
       case kRgfxAccelMethodSubmitBatch: {
+        drain_all_doorbells();
         // The client's messages no one waits for, in one call (the kext's submitBatchMethod):
         // each checked as Submit checks one, all before any is posted.
         const bool publishes = n_in == 3;
@@ -1706,7 +1852,7 @@ class Host {
         if (n_in != 1 || in[0] > UINT32_MAX) return kIOReturnBadArgument;
         // A queue's ring, never the control ring, which is this process's alone.
         if (in[0] == RGFX_CONTROL_RING_ID) return kIOReturnBadArgument;
-        drain_doorbells(c);
+        drain_all_doorbells();
         if (g_trace) say("bell %s: %llu at %.2f", c.name.c_str(), (unsigned long long)in[0], trace_now_ms());
         write_reg(RGFX_REG_DOORBELL, static_cast<uint32_t>(in[0]));
         return kIOReturnSuccess;
@@ -1729,8 +1875,10 @@ class Host {
         return surface_block(c, in, struct_in, rq.struct_in_size, rp, gone);
       case kRgfxAccelMethodSurfaceBlockRelease:
         if (n_in != 1) return kIOReturnBadArgument;
+        drain_all_doorbells();
         return surface_let_go(c, in[0], false);
       case kRgfxAccelMethodSurfaceWrites: {
+        drain_all_doorbells();
         // queue, seqno, count, then (block, IOSurfaceID) each: a command buffer's writes of
         // surfaces, which a CPU lock of one waits for.
         uint64_t words[3] = {};
@@ -1769,6 +1917,7 @@ class Host {
   // the client's own asks are.
   template <typename Gone>
   int32_t event_call(Client& c, const gpulink::Request& rq, gpulink::Reply& rp, Gone gone) {
+    drain_all_doorbells();
     const bool exporting = rq.op == gpulink::kEventExport;
     if (rq.scalars_in != 4 || rq.scalars_out != (exporting ? 1u : 2u)) return kIOReturnBadArgument;
     const uint64_t name = rq.in[0], ctx = rq.in[1], event = rq.in[2], listen = rq.in[3];
@@ -2044,6 +2193,41 @@ class Host {
       uint32_t words[2];
       memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof words);
       if (words[1] < 8 || words[1] % 8 || words[1] > data - at % data || words[1] > producer - at) break;
+      // Fast zero-copy / zero-alloc path when only -v summary counters (not --trace) are active.
+      if (!g_trace) {
+        const uint8_t* ptr = nullptr;
+        uint64_t byte_len = 0;
+        if (words[0] == RGFX_CMD_COMMAND_BUFFER && words[1] >= sizeof(RgfxCommandBuffer)) {
+          ptr = const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data);
+          byte_len = words[1];
+        } else if (words[0] == RGFX_CMD_COMMAND_BUFFER_IN_REGION &&
+                   words[1] >= sizeof(RgfxCommandBufferInRegion)) {
+          RgfxCommandBufferInRegion ref;
+          memcpy(&ref, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at % data), sizeof ref);
+          if (ref.byte_length >= sizeof(RgfxCommandBuffer) && ref.byte_length <= (64u << 20) &&
+              ref.region_offset <= size_ && ref.byte_length <= size_ - ref.region_offset) {
+            ptr = const_cast<uint8_t*>(region_ + ref.region_offset);
+            byte_len = ref.byte_length;
+          }
+        }
+        if (ptr) {
+          ++c.posted_buffers;
+          c.posted_bytes += byte_len;
+          for (uint64_t o = sizeof(RgfxCommandBuffer); o + sizeof(RgfxOpHeader) <= byte_len;) {
+            RgfxOpHeader h;
+            memcpy(&h, ptr + o, sizeof h);
+            if (h.len < sizeof h || h.len % 8 || h.len > byte_len - o) break;
+            if (h.tag == 1) ++c.passes;
+            else if (h.tag == 2) ++c.computes;
+            else if (h.tag == 3) ++c.blits;
+            else if (h.tag >= 4102 && h.tag <= 4113) ++c.draws;
+            else if (h.tag >= 8205 && h.tag <= 8208) ++c.dispatches;
+            o += h.len;
+          }
+        }
+        at += words[1];
+        continue;
+      }
       // A command buffer, in the ring or (too large for it) in a block the ring's record names.
       uint64_t seqno = 0;
       bool whole = false;
@@ -2474,6 +2658,7 @@ class Host {
   // written to the pages where one of them wrote it since, and a lock to write moves the
   // surface's CPU generation, which has the device read the pages again at their next use.
   int32_t surface_lock(int fd, uint32_t surface, bool read_only) {
+    drain_all_doorbells();
     std::unique_lock<std::mutex> hold(surface_lock_);
     for (;;) {
       auto it = surfaces_.find(surface);
@@ -2544,6 +2729,7 @@ class Host {
   // A surface is gone from every process: its memory is given out again once no block names
   // it. kIOReturnTimeout where one still does after a while (a holder that has not ended).
   int32_t surface_gone(int fd, uint32_t surface) {
+    drain_all_doorbells();
     std::unique_lock<std::mutex> hold(surface_lock_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (surfaces_.count(surface)) {
@@ -2642,6 +2828,7 @@ class Host {
   }
 
   int32_t display_wait(int fd, uint64_t name, uint64_t value, uint64_t timeout_ms, uint64_t* now) {
+    drain_all_doorbells();
     if (!display_event(name)) return kIOReturnNotReady;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::unique_lock<std::mutex> hold(lock_);
@@ -2658,6 +2845,7 @@ class Host {
   }
 
   int32_t display_signal(uint64_t name, uint64_t value) {
+    drain_all_doorbells();
     const uint64_t obj = display_event(name);
     if (!obj) return kIOReturnNotReady;
     RgfxSharedEventSetValue set = {};
@@ -2685,6 +2873,7 @@ class Host {
   // image that comes after this present's post is this present's.
   int32_t present(uint32_t surface, uint64_t* copied) {
     *copied = 0;
+    drain_all_doorbells();
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
       present_none(surface == 0 ? nullptr : "the app shows nothing");
@@ -2790,12 +2979,26 @@ class Host {
     return n == static_cast<ssize_t>(bytes.size());
   }
 
+  struct DmaBufBlock {
+    uint64_t bytes = 0;
+    int fd = -1;
+  };
+  static constexpr uint64_t kMaxDmaBufBlockBytes = 64ull << 20;
+
   RvgGraphicsDevice* device_ = nullptr;
   volatile uint8_t* region_ = nullptr;
   uint64_t size_ = 0;
   int region_fd_ = -1;
+  int dma_heap_fd_ = -1;
   uint64_t features_ = 0, taken_ = 0;
   uint32_t features_ext_ = 0;
+
+  // Cross-client causal doorbell drain: bell_drain_lock_ -> shms_lock_ (never inside lock_/client_lock).
+  std::mutex bell_drain_lock_;
+  std::mutex shms_lock_;
+  std::vector<std::shared_ptr<HostShm>> active_shms_;
+  std::vector<std::shared_ptr<HostShm>> drain_scratch_;  // protected by bell_drain_lock_
+  std::atomic<uint32_t> active_shms_count_{0};
 
   std::mutex irq_lock_;  // raised_
   std::condition_variable irq_changed_;
@@ -2829,6 +3032,9 @@ class Host {
   uint32_t next_context_ = 1;
   const void* id_owners_[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
+  std::map<uint64_t, DmaBufBlock> dma_buf_blocks_;  // region offset -> per-block dma-buf (lock_)
+  uint64_t dma_buf_allocs_ = 0;                     // protected by lock_
+  std::atomic<uint64_t> dma_buf_alloc_failures_{0};
   std::map<uint64_t, EventPort> events_;  // the shared events' ports, by name
   uint64_t event_names_ = 0;              // the last name given
   uint32_t display_context_ = 0;

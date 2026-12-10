@@ -127,6 +127,13 @@
     <string name="settings_title">Settings</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_update">Check for updates</string>
+    <string name="settings_permissions">Permissions</string>
+    <string name="settings_perm_camera">Camera</string>
+    <string name="settings_perm_mic">Microphone</string>
+    <string name="settings_perm_notifications">Notifications</string>
+    <string name="settings_perm_allowed">Allowed</string>
+    <string name="settings_perm_denied">Not allowed · tap to grant</string>
+    <string name="settings_perm_denied_settings">Not allowed · open system settings</string>
     <string name="settings_feedback">Report a problem</string>
     <string name="settings_feedback_detail">On GitHub, with this device\'s details filled in</string>
     <string name="settings_logs">Share logs</string>

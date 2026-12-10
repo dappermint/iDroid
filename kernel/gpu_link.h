@@ -18,9 +18,16 @@ namespace idroid::gpulink {
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
-inline constexpr uint32_t kDoorbellRingSize = 256;
+inline constexpr uint32_t kDoorbellRingSize = 128;
 inline constexpr uint32_t kDoorbellRingMask = kDoorbellRingSize - 1;
 inline constexpr uint32_t kClientShmSize = 4096;
+
+struct DoorbellSlot {
+  uint32_t ring_id;
+  uint32_t pad;
+  uint64_t ts_ns;  // CLOCK_MONOTONIC timestamp for strict cross-client causal ordering
+};
+static_assert(sizeof(DoorbellSlot) == 16, "DoorbellSlot must be 16 bytes");
 
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
@@ -111,10 +118,10 @@ struct ClientShm {
   std::atomic<uint32_t> bell_sleeping;
   uint8_t pad2[56];
 
-  // Lock-free doorbell ring payload (ring ids, never RGFX_CONTROL_RING_ID).
-  uint32_t bell_ring[kDoorbellRingSize];
+  // Lock-free doorbell ring payload (ring ids + CLOCK_MONOTONIC timestamps, never RGFX_CONTROL_RING_ID).
+  DoorbellSlot bell_ring[kDoorbellRingSize];
 
-  uint8_t pad3[kClientShmSize - 192 - kDoorbellRingSize * sizeof(uint32_t)];
+  uint8_t pad3[kClientShmSize - 192 - kDoorbellRingSize * sizeof(DoorbellSlot)];
 };
 static_assert(sizeof(ClientShm) == kClientShmSize, "ClientShm must fill one 4 KiB page");
 static_assert(sizeof(std::atomic<uint32_t>) == 4 && alignof(std::atomic<uint32_t>) == 4,
@@ -143,7 +150,9 @@ struct Reply {
   uint64_t client;
   uint64_t key;
   // A block of the region the client now holds, to map at its window's base + the offset;
-  // a size of 0 is none.
+  // a size of 0 is none. On Android when the host allocates the block from `/dev/dma_heap/system`,
+  // the reply also carries that dma-buf fd via SCM_RIGHTS (mapped at offset 0); otherwise the
+  // client maps from the region file at `map_offset`.
   uint64_t map_offset;
   uint64_t map_size;
   uint64_t out[kScalars];
