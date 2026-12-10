@@ -1,7 +1,7 @@
-diff --git a/Cargo.toml b/Cargo.toml
+diff --git i/Cargo.toml w/Cargo.toml
 index ba1d4bc6a4839a3c98bc788716b66bc841b96f60..7d4ee046c92798f98fb918a66342a42333901bec 100644
---- a/Cargo.toml
-+++ b/Cargo.toml
+--- i/Cargo.toml
++++ w/Cargo.toml
 @@ -136,3 +136,10 @@ debug-assertions = true
  # suite's `checked` pass leaves them off, and release has none at all (D36).
  [profile.checked.package.objc2]
@@ -13,10 +13,10 @@ index ba1d4bc6a4839a3c98bc788716b66bc841b96f60..7d4ee046c92798f98fb918a66342a423
 +metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan" }
 +metal2vulkan-air = { path = "../metal2vulkan/crates/metal2vulkan-air" }
 +metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
-diff --git a/crates/reims-vgpu-c/Cargo.toml b/crates/reims-vgpu-c/Cargo.toml
+diff --git i/crates/reims-vgpu-c/Cargo.toml w/crates/reims-vgpu-c/Cargo.toml
 index f19dfe6164a233336374db500af2290f4e9fab7e..e5725f9fa89db1de0f1b416199893d847192ad9c 100644
---- a/crates/reims-vgpu-c/Cargo.toml
-+++ b/crates/reims-vgpu-c/Cargo.toml
+--- i/crates/reims-vgpu-c/Cargo.toml
++++ w/crates/reims-vgpu-c/Cargo.toml
 @@ -37,7 +37,7 @@ log.workspace = true
  [target.'cfg(unix)'.dependencies]
  libc.workspace = true
@@ -26,10 +26,10 @@ index f19dfe6164a233336374db500af2290f4e9fab7e..e5725f9fa89db1de0f1b416199893d84
  # The library's global allocator on the two targets that ship (lib.rs).
  tikv-jemallocator.workspace = true
  
-diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+diff --git i/crates/reims-vgpu-c/include/reims_vgpu.h w/crates/reims-vgpu-c/include/reims_vgpu.h
 index 03da47ffe85780149cbc3eede656cad1b8dfbb76..014e156e3c563899407505e82f047007af124eab 100644
---- a/crates/reims-vgpu-c/include/reims_vgpu.h
-+++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+--- i/crates/reims-vgpu-c/include/reims_vgpu.h
++++ w/crates/reims-vgpu-c/include/reims_vgpu.h
 @@ -750,6 +750,38 @@ extern "C" {
  // library does not define. Any thread, inside any callback.
  const char *rvg_status_message(RvgStatus status);
@@ -69,10 +69,10 @@ index 03da47ffe85780149cbc3eede656cad1b8dfbb76..014e156e3c563899407505e82f047007
  // A new graphics device, its region mapped and zeroed, its threads started, with a window for
  // each display where the config gives them. Its config and window configs are read, with their
  // tables, before any table is the library's: a struct_size refusal runs no destroy, and a later
-diff --git a/crates/reims-vgpu-c/src/ffi/catch.rs b/crates/reims-vgpu-c/src/ffi/catch.rs
+diff --git i/crates/reims-vgpu-c/src/ffi/catch.rs w/crates/reims-vgpu-c/src/ffi/catch.rs
 index 018df41998c58e895d6e9616eac79c07dedf8ca0..48ee70662efa7c57b6592b2cbab8884df10aa597 100644
---- a/crates/reims-vgpu-c/src/ffi/catch.rs
-+++ b/crates/reims-vgpu-c/src/ffi/catch.rs
+--- i/crates/reims-vgpu-c/src/ffi/catch.rs
++++ w/crates/reims-vgpu-c/src/ffi/catch.rs
 @@ -3,12 +3,12 @@
  //! Windows takes Linux's (`linux.rs`): std's `catch_unwind`, which a foreign exception ends the
  //! process at, as on Linux.
@@ -88,10 +88,10 @@ index 018df41998c58e895d6e9616eac79c07dedf8ca0..48ee70662efa7c57b6592b2cbab8884d
  pub(super) use linux::catch;
  #[cfg(target_os = "macos")]
  pub(super) use macos::catch;
-diff --git a/crates/reims-vgpu-c/src/ffi/tests.rs b/crates/reims-vgpu-c/src/ffi/tests.rs
+diff --git i/crates/reims-vgpu-c/src/ffi/tests.rs w/crates/reims-vgpu-c/src/ffi/tests.rs
 index 50330eb27920b4d918973190326584125bcec5d2..4b65ec9eb39610764f24d9fe558605c004f4b10b 100644
---- a/crates/reims-vgpu-c/src/ffi/tests.rs
-+++ b/crates/reims-vgpu-c/src/ffi/tests.rs
+--- i/crates/reims-vgpu-c/src/ffi/tests.rs
++++ w/crates/reims-vgpu-c/src/ffi/tests.rs
 @@ -8,7 +8,7 @@ use reims_vgpu_vulkan::core::testkit::death::{exit_signal, no_core_at_spawn};
  
  use super::*;
@@ -101,10 +101,10 @@ index 50330eb27920b4d918973190326584125bcec5d2..4b65ec9eb39610764f24d9fe558605c0
  mod linux;
  #[cfg(target_os = "macos")]
  mod macos;
-diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+diff --git i/crates/reims-vgpu-c/src/lib.rs w/crates/reims-vgpu-c/src/lib.rs
 index 6e47efcc15a42875581b7e0e21708b2f4ecc3412..bfdd0480a9fa48509de238b6cf0cbbaa4d8a410d 100644
---- a/crates/reims-vgpu-c/src/lib.rs
-+++ b/crates/reims-vgpu-c/src/lib.rs
+--- i/crates/reims-vgpu-c/src/lib.rs
++++ w/crates/reims-vgpu-c/src/lib.rs
 @@ -47,7 +47,7 @@ pub use status::RvgStatus;
  /// symbols are prefixed (`_rjem_`), so the host's C code and the drivers keep the system's
  /// `malloc`, and no block crosses between the two: the host is handed no block.
@@ -114,10 +114,10 @@ index 6e47efcc15a42875581b7e0e21708b2f4ecc3412..bfdd0480a9fa48509de238b6cf0cbbaa
      all(target_os = "macos", target_arch = "aarch64")
  ))]
  #[global_allocator]
-diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+diff --git i/crates/reims-vgpu-c/src/window.rs w/crates/reims-vgpu-c/src/window.rs
 index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc77b6e0a7 100644
---- a/crates/reims-vgpu-c/src/window.rs
-+++ b/crates/reims-vgpu-c/src/window.rs
+--- i/crates/reims-vgpu-c/src/window.rs
++++ w/crates/reims-vgpu-c/src/window.rs
 @@ -4,6 +4,9 @@
  //! A window's callbacks run one at a time across every window of the process: on macOS on the
  //! process's main thread, where AppKit runs, and on Linux on the library's thread
@@ -183,10 +183,10 @@ index 187d13418ff4a71723487ce16353c579dc13114b..0a9482c1ba6adcf4e87af5465536dffc
 +
  #[cfg(test)]
  mod tests;
-diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+diff --git i/crates/reims-vgpu-graphics/src/device.rs w/crates/reims-vgpu-graphics/src/device.rs
 index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431db6b1f80 100644
---- a/crates/reims-vgpu-graphics/src/device.rs
-+++ b/crates/reims-vgpu-graphics/src/device.rs
+--- i/crates/reims-vgpu-graphics/src/device.rs
++++ w/crates/reims-vgpu-graphics/src/device.rs
 @@ -2607,7 +2607,7 @@ impl Device {
  
      /// Sets how long [`Self::quiesce`] waits for the device's work under way, in place of 5 s: for
@@ -196,10 +196,10 @@ index 2e281806bfd5cf5c71fa19c1082ebda99a99638b..7f1397d42cd376dcf5a3d50d751f3431
      pub(crate) fn set_quiesce_within(&self, within: Duration) {
          *self.shared.quiesce_within.lock() = within;
      }
-diff --git a/crates/reims-vgpu-graphics/src/device/tests.rs b/crates/reims-vgpu-graphics/src/device/tests.rs
+diff --git i/crates/reims-vgpu-graphics/src/device/tests.rs w/crates/reims-vgpu-graphics/src/device/tests.rs
 index b377c6f02f92b8f86284570f80ce3660bf46f16d..2125cc14212cee244e11d8780c8bfa7f1c2f08f3 100644
---- a/crates/reims-vgpu-graphics/src/device/tests.rs
-+++ b/crates/reims-vgpu-graphics/src/device/tests.rs
+--- i/crates/reims-vgpu-graphics/src/device/tests.rs
++++ w/crates/reims-vgpu-graphics/src/device/tests.rs
 @@ -4661,7 +4661,7 @@ fn a_guest_without_doorbell_asks_is_answered_at_any_doorbell_and_not_routed() {
  
  /// Writes `count` to the bell `fd` as KVM's `ioeventfd` does for that many doorbell writes: an
@@ -281,10 +281,10 @@ index b377c6f02f92b8f86284570f80ce3660bf46f16d..2125cc14212cee244e11d8780c8bfa7f
  #[test]
  fn a_quiesce_while_a_reset_waits_for_a_lane_that_waits_for_the_host_s_lock_is_refused() {
      const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
-diff --git a/crates/reims-vgpu-graphics/src/device/tests/pages.rs b/crates/reims-vgpu-graphics/src/device/tests/pages.rs
+diff --git i/crates/reims-vgpu-graphics/src/device/tests/pages.rs w/crates/reims-vgpu-graphics/src/device/tests/pages.rs
 index 91d67b9565e48836cfac68c7806eeeb6c274b744..0e0c7fc495ea068ee7c782953aacd3cc4807ef35 100644
---- a/crates/reims-vgpu-graphics/src/device/tests/pages.rs
-+++ b/crates/reims-vgpu-graphics/src/device/tests/pages.rs
+--- i/crates/reims-vgpu-graphics/src/device/tests/pages.rs
++++ w/crates/reims-vgpu-graphics/src/device/tests/pages.rs
 @@ -240,7 +240,7 @@ fn without_doorbell_pages_the_doorbells_are_the_register_s() {
          bind(&rig, 3, 5);
          assert_eq!(bound(&rig), vec![0; RGFX_DOORBELL_PAGES as usize]);
@@ -312,10 +312,10 @@ index 91d67b9565e48836cfac68c7806eeeb6c274b744..0e0c7fc495ea068ee7c782953aacd3cc
  #[test]
  fn a_page_bound_again_drops_the_routes_of_its_old_context() {
      let taking = Arc::new(Taking::default());
-diff --git a/crates/reims-vgpu-graphics/src/wake.rs b/crates/reims-vgpu-graphics/src/wake.rs
+diff --git i/crates/reims-vgpu-graphics/src/wake.rs w/crates/reims-vgpu-graphics/src/wake.rs
 index 575c9560a95aba45df42969ca82a33e048abebfe..e5eb8c201b48d870524a20bce857dadd210686d3 100644
---- a/crates/reims-vgpu-graphics/src/wake.rs
-+++ b/crates/reims-vgpu-graphics/src/wake.rs
+--- i/crates/reims-vgpu-graphics/src/wake.rs
++++ w/crates/reims-vgpu-graphics/src/wake.rs
 @@ -78,7 +78,7 @@ mod tests {
      }
  
@@ -325,10 +325,10 @@ index 575c9560a95aba45df42969ca82a33e048abebfe..e5eb8c201b48d870524a20bce857dadd
      #[test]
      fn a_bells_eventfd_counts_its_writes() {
          use std::os::fd::AsRawFd;
-diff --git a/crates/reims-vgpu-graphics/src/wake/unix.rs b/crates/reims-vgpu-graphics/src/wake/unix.rs
+diff --git i/crates/reims-vgpu-graphics/src/wake/unix.rs w/crates/reims-vgpu-graphics/src/wake/unix.rs
 index aadf00c2fdbc816399b1b4286fcff9bedcbe7d3e..55e90e70f39e7968dbe1984f4d4f00e0b6b6348b 100644
---- a/crates/reims-vgpu-graphics/src/wake/unix.rs
-+++ b/crates/reims-vgpu-graphics/src/wake/unix.rs
+--- i/crates/reims-vgpu-graphics/src/wake/unix.rs
++++ w/crates/reims-vgpu-graphics/src/wake/unix.rs
 @@ -146,7 +146,7 @@ impl Wake {
  /// where the host refuses one, and on a host with no eventfd, whose queues' doorbells run the
  /// device's write as before.
@@ -347,10 +347,10 @@ index aadf00c2fdbc816399b1b4286fcff9bedcbe7d3e..55e90e70f39e7968dbe1984f4d4f00e0
      {
          None
      }
-diff --git a/crates/reims-vgpu-video/Cargo.toml b/crates/reims-vgpu-video/Cargo.toml
+diff --git i/crates/reims-vgpu-video/Cargo.toml w/crates/reims-vgpu-video/Cargo.toml
 index ce99a94693fa73ccb6efb562838a09b981340960..f939cfbc82d3108822020a2f25ce891504d810d7 100644
---- a/crates/reims-vgpu-video/Cargo.toml
-+++ b/crates/reims-vgpu-video/Cargo.toml
+--- i/crates/reims-vgpu-video/Cargo.toml
++++ w/crates/reims-vgpu-video/Cargo.toml
 @@ -45,5 +45,5 @@ windows-sys = { workspace = true, features = [
  
  # The tests of VA-API's bounded waits hold the GPU with a compute shader of their own, on Vulkan
@@ -358,10 +358,10 @@ index ce99a94693fa73ccb6efb562838a09b981340960..f939cfbc82d3108822020a2f25ce8915
 -[target.'cfg(target_os = "linux")'.dev-dependencies]
 +[target.'cfg(any(target_os = "linux", target_os = "android"))'.dev-dependencies]
  ash.workspace = true
-diff --git a/crates/reims-vgpu-video/examples/h264-framemd5/main.rs b/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
+diff --git i/crates/reims-vgpu-video/examples/h264-framemd5/main.rs w/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
 index aba560a6b9d9db82082a6eac06da59454394457c..ddf442a91903df6764599169e15d3a09dd44fbf9 100644
---- a/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
-+++ b/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
+--- i/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
++++ w/crates/reims-vgpu-video/examples/h264-framemd5/main.rs
 @@ -24,10 +24,10 @@
  //! Prints `frame <index> id <sample> poc <poc> <md5>` per frame, and the
  //! time spent to stderr.
@@ -408,10 +408,10 @@ index aba560a6b9d9db82082a6eac06da59454394457c..ddf442a91903df6764599169e15d3a09
          let display =
              Display::open(&options.node, StdRuntime::shared()).map_err(|e| e.to_string())?;
          #[cfg(windows)]
-diff --git a/crates/reims-vgpu-video/examples/hevc-framemd5.rs b/crates/reims-vgpu-video/examples/hevc-framemd5.rs
+diff --git i/crates/reims-vgpu-video/examples/hevc-framemd5.rs w/crates/reims-vgpu-video/examples/hevc-framemd5.rs
 index 50908cf2d3f709a86cd3b710686dba116ee4aad6..9bc7afcf776a4969145c24dd11162b998a163d09 100644
---- a/crates/reims-vgpu-video/examples/hevc-framemd5.rs
-+++ b/crates/reims-vgpu-video/examples/hevc-framemd5.rs
+--- i/crates/reims-vgpu-video/examples/hevc-framemd5.rs
++++ w/crates/reims-vgpu-video/examples/hevc-framemd5.rs
 @@ -34,10 +34,10 @@
  //! Prints `frame <index> id <sample> poc <poc> <md5>` per frame, and the
  //! time spent to stderr.
@@ -458,10 +458,10 @@ index 50908cf2d3f709a86cd3b710686dba116ee4aad6..9bc7afcf776a4969145c24dd11162b99
          let display =
              Display::open(&options.node, StdRuntime::shared()).map_err(|e| e.to_string())?;
          #[cfg(windows)]
-diff --git a/crates/reims-vgpu-video/examples/nvidia-encode.rs b/crates/reims-vgpu-video/examples/nvidia-encode.rs
+diff --git i/crates/reims-vgpu-video/examples/nvidia-encode.rs w/crates/reims-vgpu-video/examples/nvidia-encode.rs
 index 264abbe10200cc263c3a052c973f7c93f1afa678..da5ade0c88f1992d8f07687bc54df25ebcaa0404 100644
---- a/crates/reims-vgpu-video/examples/nvidia-encode.rs
-+++ b/crates/reims-vgpu-video/examples/nvidia-encode.rs
+--- i/crates/reims-vgpu-video/examples/nvidia-encode.rs
++++ w/crates/reims-vgpu-video/examples/nvidia-encode.rs
 @@ -22,7 +22,7 @@
  //!   --params FILE  write the parameter sets NVENC answers, Annex B
  //! ```
@@ -486,10 +486,10 @@ index 264abbe10200cc263c3a052c973f7c93f1afa678..da5ade0c88f1992d8f07687bc54df25e
  fn main() {
      eprintln!("nvidia-encode needs Linux and NVIDIA's driver");
  }
-diff --git a/crates/reims-vgpu-video/examples/nvidia-probe.rs b/crates/reims-vgpu-video/examples/nvidia-probe.rs
+diff --git i/crates/reims-vgpu-video/examples/nvidia-probe.rs w/crates/reims-vgpu-video/examples/nvidia-probe.rs
 index 34de1dbfced3f081420335a75c6333d0b3c3ff9f..e3e78330d4528ffd42a40243febd4901b557f803 100644
---- a/crates/reims-vgpu-video/examples/nvidia-probe.rs
-+++ b/crates/reims-vgpu-video/examples/nvidia-probe.rs
+--- i/crates/reims-vgpu-video/examples/nvidia-probe.rs
++++ w/crates/reims-vgpu-video/examples/nvidia-probe.rs
 @@ -10,7 +10,7 @@
  //! cargo run --example nvidia-probe -- 0000:01:00.0
  //! ```
@@ -514,10 +514,10 @@ index 34de1dbfced3f081420335a75c6333d0b3c3ff9f..e3e78330d4528ffd42a40243febd4901
  fn main() {
      eprintln!("nvidia-probe needs Linux and NVIDIA's driver");
  }
-diff --git a/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs b/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
+diff --git i/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs w/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
 index 32f9c717cb03c90a5963464d94f6d6aefa489181..9cbbaa4ea12b1e254831a6c1adadabe3216ca2fd 100644
---- a/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
-+++ b/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
+--- i/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
++++ w/crates/reims-vgpu-video/examples/vaapi-encode-probe.rs
 @@ -6,17 +6,17 @@
  //! cargo run --example vaapi-encode-probe -- /dev/dri/renderD128 /dev/dri/renderD129
  //! ```
@@ -539,10 +539,10 @@ index 32f9c717cb03c90a5963464d94f6d6aefa489181..9cbbaa4ea12b1e254831a6c1adadabe3
  mod linux {
      use reims_vgpu_video::core::runtime::StdRuntime;
      use std::process::ExitCode;
-diff --git a/crates/reims-vgpu-video/examples/vaapi-encode/main.rs b/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
+diff --git i/crates/reims-vgpu-video/examples/vaapi-encode/main.rs w/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
 index 9aba0d16156330b05f8f6decc014da774d9faf6c..f49a8f8eeac5584881fc080b2be7f70c45b9be91 100644
---- a/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
-+++ b/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
+--- i/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
++++ w/crates/reims-vgpu-video/examples/vaapi-encode/main.rs
 @@ -29,10 +29,10 @@
  //! Prints the encoder's choices, its speed, and the DRM engine counters of
  //! its own render node from `/proc/self/fdinfo` to stderr.
@@ -571,10 +571,10 @@ index 9aba0d16156330b05f8f6decc014da774d9faf6c..f49a8f8eeac5584881fc080b2be7f70c
  mod linux {
      use std::fs::File;
      use std::io::{BufWriter, Read, Write};
-diff --git a/crates/reims-vgpu-video/examples/vaapi-probe.rs b/crates/reims-vgpu-video/examples/vaapi-probe.rs
+diff --git i/crates/reims-vgpu-video/examples/vaapi-probe.rs w/crates/reims-vgpu-video/examples/vaapi-probe.rs
 index 636ca9dad3abd8a03a9cdd233935d794b4f8ef30..572d9139e6a13f38024cf8048434125dd5fa7418 100644
---- a/crates/reims-vgpu-video/examples/vaapi-probe.rs
-+++ b/crates/reims-vgpu-video/examples/vaapi-probe.rs
+--- i/crates/reims-vgpu-video/examples/vaapi-probe.rs
++++ w/crates/reims-vgpu-video/examples/vaapi-probe.rs
 @@ -10,17 +10,17 @@
  //!
  //! With no arguments it probes every `/dev/dri/renderD*`.
@@ -596,10 +596,10 @@ index 636ca9dad3abd8a03a9cdd233935d794b4f8ef30..572d9139e6a13f38024cf8048434125d
  mod linux {
      use reims_vgpu_video::core::runtime::StdRuntime;
      use std::process::ExitCode;
-diff --git a/crates/reims-vgpu-video/src/codec/av1/decoder.rs b/crates/reims-vgpu-video/src/codec/av1/decoder.rs
+diff --git i/crates/reims-vgpu-video/src/codec/av1/decoder.rs w/crates/reims-vgpu-video/src/codec/av1/decoder.rs
 index 905bf60671a857325f89033db0f7c070098e3711..62fd7af77425836b23018aeb570105788b9b1040 100644
---- a/crates/reims-vgpu-video/src/codec/av1/decoder.rs
-+++ b/crates/reims-vgpu-video/src/codec/av1/decoder.rs
+--- i/crates/reims-vgpu-video/src/codec/av1/decoder.rs
++++ w/crates/reims-vgpu-video/src/codec/av1/decoder.rs
 @@ -206,7 +206,7 @@ impl<A: Accelerator> Decoder<A> {
      /// the accelerator is handed them, the slots keeping what the stream coded: the card tests'
      /// decodes of a stream without its grain, so that what is output is the decoded frame
@@ -609,10 +609,10 @@ index 905bf60671a857325f89033db0f7c070098e3711..62fd7af77425836b23018aeb57010578
      pub(crate) fn alter_film_grain(&mut self, alter: fn(&mut frame::FilmGrainParams)) {
          self.film_grain = Some(alter);
      }
-diff --git a/crates/reims-vgpu-video/src/codec/av1/tests.rs b/crates/reims-vgpu-video/src/codec/av1/tests.rs
+diff --git i/crates/reims-vgpu-video/src/codec/av1/tests.rs w/crates/reims-vgpu-video/src/codec/av1/tests.rs
 index 7464ab9a256a424bd2bff1c52236f22ada5e8272..0fa075ed674e143121ab4e92e2108568135c722f 100644
---- a/crates/reims-vgpu-video/src/codec/av1/tests.rs
-+++ b/crates/reims-vgpu-video/src/codec/av1/tests.rs
+--- i/crates/reims-vgpu-video/src/codec/av1/tests.rs
++++ w/crates/reims-vgpu-video/src/codec/av1/tests.rs
 @@ -11,11 +11,11 @@
  //! demux copied it out of the AVIF, byte for byte; its MD5 is libdav1d's decode of the AVIF.
  
@@ -654,10 +654,10 @@ index 7464ab9a256a424bd2bff1c52236f22ada5e8272..0fa075ed674e143121ab4e92e2108568
          grain: Some(include_str!("tests/streams/aom-grain.grain")),
          ..stream!("aom-grain", (352, 288), 8, true)
      },
-diff --git a/crates/reims-vgpu-video/src/codec/hevc/tests.rs b/crates/reims-vgpu-video/src/codec/hevc/tests.rs
+diff --git i/crates/reims-vgpu-video/src/codec/hevc/tests.rs w/crates/reims-vgpu-video/src/codec/hevc/tests.rs
 index 6e393d364122b4806e2207f512fb661c0ec52032..909dd7610a4de05e65447a428856d8f466977244 100644
---- a/crates/reims-vgpu-video/src/codec/hevc/tests.rs
-+++ b/crates/reims-vgpu-video/src/codec/hevc/tests.rs
+--- i/crates/reims-vgpu-video/src/codec/hevc/tests.rs
++++ w/crates/reims-vgpu-video/src/codec/hevc/tests.rs
 @@ -328,7 +328,7 @@ pub(crate) fn sps_of(
  /// A 64x48 SPS of the range extensions' 4:4:4 at 8 bits whose `sps_range_extension()` has the
  /// nine flags `tools`, the first the most significant, the rest as [`SpsSpec`]'s default: a
@@ -676,10 +676,10 @@ index 6e393d364122b4806e2207f512fb661c0ec52032..909dd7610a4de05e65447a428856d8f4
  pub(crate) fn pps_with_range_extension(extension: pps::PpsRangeExtension) -> Vec<u8> {
      pps(&PpsSpec {
          transform_skip: true,
-diff --git a/crates/reims-vgpu-video/src/lib.rs b/crates/reims-vgpu-video/src/lib.rs
+diff --git i/crates/reims-vgpu-video/src/lib.rs w/crates/reims-vgpu-video/src/lib.rs
 index 0f0cc72d872bc3f1cbd269a26b4260f95410da93..5f36709d968571037385ffb7c7a242ac97c8a810 100644
---- a/crates/reims-vgpu-video/src/lib.rs
-+++ b/crates/reims-vgpu-video/src/lib.rs
+--- i/crates/reims-vgpu-video/src/lib.rs
++++ w/crates/reims-vgpu-video/src/lib.rs
 @@ -16,12 +16,12 @@
  
  pub mod codec;
@@ -696,10 +696,10 @@ index 0f0cc72d872bc3f1cbd269a26b4260f95410da93..5f36709d968571037385ffb7c7a242ac
  pub mod vaapi;
  pub mod video_delay;
  #[cfg(target_os = "macos")]
-diff --git a/crates/reims-vgpu-video/src/nvidia.rs b/crates/reims-vgpu-video/src/nvidia.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia.rs w/crates/reims-vgpu-video/src/nvidia.rs
 index 1672dcb5fdea73edd1d3e9d672d35be4c2fe8ac7..fbbcd2b50535269af8e978f15926f892e20c567c 100644
---- a/crates/reims-vgpu-video/src/nvidia.rs
-+++ b/crates/reims-vgpu-video/src/nvidia.rs
+--- i/crates/reims-vgpu-video/src/nvidia.rs
++++ w/crates/reims-vgpu-video/src/nvidia.rs
 @@ -32,7 +32,7 @@ mod decode;
  mod dl;
  mod error;
@@ -709,10 +709,10 @@ index 1672dcb5fdea73edd1d3e9d672d35be4c2fe8ac7..fbbcd2b50535269af8e978f15926f892
  mod layout;
  mod nvdec;
  mod nvenc;
-diff --git a/crates/reims-vgpu-video/src/nvidia/annex_b.rs b/crates/reims-vgpu-video/src/nvidia/annex_b.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/annex_b.rs w/crates/reims-vgpu-video/src/nvidia/annex_b.rs
 index 84fe80024e8fd7b36cb4d83fb0f3f21207282a95..5d55babf42cad2ebd8918aa6769390765bf404c4 100644
---- a/crates/reims-vgpu-video/src/nvidia/annex_b.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/annex_b.rs
+--- i/crates/reims-vgpu-video/src/nvidia/annex_b.rs
++++ w/crates/reims-vgpu-video/src/nvidia/annex_b.rs
 @@ -804,7 +804,7 @@ impl AnnexBPicture {
  }
  
@@ -722,10 +722,10 @@ index 84fe80024e8fd7b36cb4d83fb0f3f21207282a95..5d55babf42cad2ebd8918aa676939076
  mod av1_tests;
  #[cfg(test)]
  mod tests;
-diff --git a/crates/reims-vgpu-video/src/nvidia/cuda.rs b/crates/reims-vgpu-video/src/nvidia/cuda.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/cuda.rs w/crates/reims-vgpu-video/src/nvidia/cuda.rs
 index 058fc82926e87bf5fb851d32fcb1bd20683bffbe..d6482827b5a33d4ef7593dd0c0b835b2907be44d 100644
---- a/crates/reims-vgpu-video/src/nvidia/cuda.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/cuda.rs
+--- i/crates/reims-vgpu-video/src/nvidia/cuda.rs
++++ w/crates/reims-vgpu-video/src/nvidia/cuda.rs
 @@ -49,7 +49,7 @@ impl Cuda {
      }
  
@@ -744,10 +744,10 @@ index 058fc82926e87bf5fb851d32fcb1bd20683bffbe..d6482827b5a33d4ef7593dd0c0b835b2
          crate::probes::timeline::stamp(call);
          if result == ffi::CUDA_SUCCESS {
              return Ok(());
-diff --git a/crates/reims-vgpu-video/src/nvidia/dl.rs b/crates/reims-vgpu-video/src/nvidia/dl.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/dl.rs w/crates/reims-vgpu-video/src/nvidia/dl.rs
 index 4d63e3b0a9866f1fcdfbf376f4991271e98ff1bd..27220d1ebd3184bba608f45575f84214edf850f1 100644
---- a/crates/reims-vgpu-video/src/nvidia/dl.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/dl.rs
+--- i/crates/reims-vgpu-video/src/nvidia/dl.rs
++++ w/crates/reims-vgpu-video/src/nvidia/dl.rs
 @@ -20,7 +20,7 @@ use std::fmt;
  use std::ptr::NonNull;
  
@@ -775,10 +775,10 @@ index 4d63e3b0a9866f1fcdfbf376f4991271e98ff1bd..27220d1ebd3184bba608f45575f84214
  #[derive(Clone, Copy, Debug)]
  pub(crate) struct Signature {
      /// The function's name in the library, or its field's in a table.
-diff --git a/crates/reims-vgpu-video/src/nvidia/external.rs b/crates/reims-vgpu-video/src/nvidia/external.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/external.rs w/crates/reims-vgpu-video/src/nvidia/external.rs
 index e19b2e1828b31d58aa629c75d3a2d2f38067f078..4123a00c48f64f8e0a9274b2ce40dff0a5147daa 100644
---- a/crates/reims-vgpu-video/src/nvidia/external.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/external.rs
+--- i/crates/reims-vgpu-video/src/nvidia/external.rs
++++ w/crates/reims-vgpu-video/src/nvidia/external.rs
 @@ -273,5 +273,5 @@ impl Drop for ImportedBuffer {
  }
  
@@ -786,10 +786,10 @@ index e19b2e1828b31d58aa629c75d3a2d2f38067f078..4123a00c48f64f8e0a9274b2ce40dff0
 -#[cfg(target_os = "linux")]
 +#[cfg(any(target_os = "linux", target_os = "android"))]
  mod tests;
-diff --git a/crates/reims-vgpu-video/src/nvidia/nvdec.rs b/crates/reims-vgpu-video/src/nvidia/nvdec.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/nvdec.rs w/crates/reims-vgpu-video/src/nvidia/nvdec.rs
 index edcc538d6fc874aedd11ea44a1163e701f29d331..22df4898f1b8f710c0b10f4d30287f9bfa674491 100644
---- a/crates/reims-vgpu-video/src/nvidia/nvdec.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/nvdec.rs
+--- i/crates/reims-vgpu-video/src/nvidia/nvdec.rs
++++ w/crates/reims-vgpu-video/src/nvidia/nvdec.rs
 @@ -32,7 +32,7 @@ impl Nvdec {
      pub(crate) fn get() -> Result<&'static Self, Error> {
          NVDEC
@@ -808,10 +808,10 @@ index edcc538d6fc874aedd11ea44a1163e701f29d331..22df4898f1b8f710c0b10f4d30287f9b
  mod tests {
      use super::{ChromaFormat, NvdecCodec, decode_capabilities};
      use crate::nvidia::cuda::{Gpu, GpuSelector};
-diff --git a/crates/reims-vgpu-video/src/nvidia/nvenc.rs b/crates/reims-vgpu-video/src/nvidia/nvenc.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/nvenc.rs w/crates/reims-vgpu-video/src/nvidia/nvenc.rs
 index ba339ac2807d14458adc7a13843ede986b4104bf..0a1ff27bfd83756a77da6810813dac57f7153c6e 100644
---- a/crates/reims-vgpu-video/src/nvidia/nvenc.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/nvenc.rs
+--- i/crates/reims-vgpu-video/src/nvidia/nvenc.rs
++++ w/crates/reims-vgpu-video/src/nvidia/nvenc.rs
 @@ -57,7 +57,7 @@ impl Nvenc {
      }
  
@@ -821,10 +821,10 @@ index ba339ac2807d14458adc7a13843ede986b4104bf..0a1ff27bfd83756a77da6810813dac57
          let library = Library::open(c"libnvidia-encode.so.1")?;
          #[cfg(windows)]
          let library = Library::open(c"nvEncodeAPI64.dll")?;
-diff --git a/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs b/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
+diff --git i/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs w/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
 index ba50ea1fc772329ecf231b35fa79d3d797bf3a6f..fee5b76a3c3aa41bada28490e717c222e2c50e10 100644
---- a/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
-+++ b/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
+--- i/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
++++ w/crates/reims-vgpu-video/src/nvidia/nvenc/ffi.rs
 @@ -947,7 +947,7 @@ macro_rules! function_list {
              pub(crate) reserved2: [*mut c_void; $count],
          }
@@ -834,10 +834,10 @@ index ba50ea1fc772329ecf231b35fa79d3d797bf3a6f..fee5b76a3c3aa41bada28490e717c222
          impl $name {
              /// Each entry's C signature as declared here, for the check
              /// against the header.
-diff --git a/crates/reims-vgpu-video/src/vaapi/va/av1.rs b/crates/reims-vgpu-video/src/vaapi/va/av1.rs
+diff --git i/crates/reims-vgpu-video/src/vaapi/va/av1.rs w/crates/reims-vgpu-video/src/vaapi/va/av1.rs
 index 1612f1a58b8093247b0bbf59ac9e69a338bb075f..5b32a1ab10d5db9987bc57da815037bc024cc674 100644
---- a/crates/reims-vgpu-video/src/vaapi/va/av1.rs
-+++ b/crates/reims-vgpu-video/src/vaapi/va/av1.rs
+--- i/crates/reims-vgpu-video/src/vaapi/va/av1.rs
++++ w/crates/reims-vgpu-video/src/vaapi/va/av1.rs
 @@ -39,7 +39,7 @@ impl Av1Decoder {
  
      /// Has the driver apply grain of the parameters `alter` makes of each frame's (the codec
@@ -847,10 +847,10 @@ index 1612f1a58b8093247b0bbf59ac9e69a338bb075f..5b32a1ab10d5db9987bc57da815037bc
      pub(crate) fn alter_film_grain(
          &mut self,
          alter: fn(&mut crate::codec::av1::frame::FilmGrainParams),
-diff --git a/crates/reims-vgpu-video/src/vaapi/va/display.rs b/crates/reims-vgpu-video/src/vaapi/va/display.rs
+diff --git i/crates/reims-vgpu-video/src/vaapi/va/display.rs w/crates/reims-vgpu-video/src/vaapi/va/display.rs
 index 5276e8411f8634fe8852e59e7e834a0c268655f5..c4b8155b7be4b7d3a8092c82d9ee2f7f91c216b4 100644
---- a/crates/reims-vgpu-video/src/vaapi/va/display.rs
-+++ b/crates/reims-vgpu-video/src/vaapi/va/display.rs
+--- i/crates/reims-vgpu-video/src/vaapi/va/display.rs
++++ w/crates/reims-vgpu-video/src/vaapi/va/display.rs
 @@ -138,7 +138,7 @@ impl From<crate::codec::av1::Error> for Error {
  /// `Ok` for `VA_STATUS_SUCCESS`, else the error with libva's text.
  pub(crate) fn check(call: &'static str, status: ffi::VAStatus) -> Result<(), Error> {
@@ -860,10 +860,10 @@ index 5276e8411f8634fe8852e59e7e834a0c268655f5..c4b8155b7be4b7d3a8092c82d9ee2f7f
      crate::probes::timeline::stamp(call);
      if status == ffi::VA_STATUS_SUCCESS {
          return Ok(());
-diff --git a/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs b/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
+diff --git i/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs w/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
 index b6d7cc56da71fcd883fc638b2df25507c144f773..1e33524fbfa63cc1de8ef33a5b2d585df3dbf8f3 100644
---- a/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
-+++ b/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
+--- i/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
++++ w/crates/reims-vgpu-video/src/vaapi/va/surface/lazy.rs
 @@ -147,7 +147,7 @@ fn ms(time: Duration) -> f64 {
  /// where it gives none), and what of that is resident (`drm-resident-*`, or the same where it
  /// gives none); `None` off Linux, or where no client gives either.
@@ -888,10 +888,10 @@ index b6d7cc56da71fcd883fc638b2df25507c144f773..1e33524fbfa63cc1de8ef33a5b2d585d
  fn sizes(text: &str, prefix: &str) -> Vec<u64> {
      let mut sizes = Vec::new();
      for line in text.lines() {
-diff --git a/crates/reims-vgpu-vulkan/Cargo.toml b/crates/reims-vgpu-vulkan/Cargo.toml
+diff --git i/crates/reims-vgpu-vulkan/Cargo.toml w/crates/reims-vgpu-vulkan/Cargo.toml
 index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a39f12d7b0 100644
---- a/crates/reims-vgpu-vulkan/Cargo.toml
-+++ b/crates/reims-vgpu-vulkan/Cargo.toml
+--- i/crates/reims-vgpu-vulkan/Cargo.toml
++++ w/crates/reims-vgpu-vulkan/Cargo.toml
 @@ -40,7 +40,7 @@ libc.workspace = true
  
  # On Linux the OS services are this crate's own (`os/linux.rs`): threads, clocks, the views of
@@ -901,10 +901,10 @@ index 7477f8adb5dc1dd6134519657285bd5543786e80..6de7cf8ff2e6dbe34f58860ca74472a3
  libc.workspace = true
  
  # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
-diff --git a/crates/reims-vgpu-vulkan/src/answer.rs b/crates/reims-vgpu-vulkan/src/answer.rs
+diff --git i/crates/reims-vgpu-vulkan/src/answer.rs w/crates/reims-vgpu-vulkan/src/answer.rs
 index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c50318a35 100644
---- a/crates/reims-vgpu-vulkan/src/answer.rs
-+++ b/crates/reims-vgpu-vulkan/src/answer.rs
+--- i/crates/reims-vgpu-vulkan/src/answer.rs
++++ w/crates/reims-vgpu-vulkan/src/answer.rs
 @@ -120,7 +120,7 @@ static OUT_OF_HOST_MEMORY: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
  /// answer is counted ([`out_of_host_memory_count`], [`degradation_counts`]) and logged at the
  /// first, and at each power of two, at debug after the first (`core::logging`'s once per kind).
@@ -914,10 +914,10 @@ index 533176a3e81c79c492aae1baf44d66deb1f80309..bedce006e928deabdff22b3f6691574c
  pub(crate) fn out_of_host_memory(call: &'static str, detail: impl FnOnce() -> String) {
      use std::sync::atomic::Ordering;
      if strict() {
-diff --git a/crates/reims-vgpu-vulkan/src/core/host/types.rs b/crates/reims-vgpu-vulkan/src/core/host/types.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/host/types.rs w/crates/reims-vgpu-vulkan/src/core/host/types.rs
 index b0bc39fd0988df5ea253009b68446ca3565034a8..394cc17b1f97016c4bf42ddf1bacef554a15d120 100644
---- a/crates/reims-vgpu-vulkan/src/core/host/types.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/host/types.rs
+--- i/crates/reims-vgpu-vulkan/src/core/host/types.rs
++++ w/crates/reims-vgpu-vulkan/src/core/host/types.rs
 @@ -78,7 +78,7 @@ pub const ZERO_REGION_END: usize = 0x1_0000_0000;
  /// `vm.mmap_min_addr` is 65536, as stock x86-64 distributions set it. Above it a process's
  /// mappings, the guest's memory among them, may lie anywhere, below 4 GiB too. A host whose floor
@@ -927,10 +927,10 @@ index b0bc39fd0988df5ea253009b68446ca3565034a8..394cc17b1f97016c4bf42ddf1bacef55
  pub const ZERO_REGION_END: usize = 0x1_0000;
  
  /// Where the zero region ends on Windows: 64 KiB, which Win64 leaves unmapped in every process.
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs w/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
 index 7692dee3a8a889b0844883e8306f23166f9e325d..9813a48e6c39ae96e9bec8b5d9b74f13d9b93e25 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/death/sys.rs
 @@ -1,14 +1,14 @@
  //! The system calls and constants the harness uses, in one file per OS with the same names where
  //! they mean the same: the C library's on Linux and macOS, Win32's on Windows.
@@ -948,10 +948,10 @@ index 7692dee3a8a889b0844883e8306f23166f9e325d..9813a48e6c39ae96e9bec8b5d9b74f13
  pub use linux::*;
  #[cfg(target_os = "macos")]
  pub use macos::*;
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs w/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
 index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..d177163bcb6df0aa3f34da70e8e9e0ec7dcf66b2 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/death/sys/linux.rs
 @@ -36,21 +36,41 @@ pub union Handler {
  
  /// glibc's `struct sigaction` as `sigaction(2)` takes it: the handler, `sigset_t` (1024 bits),
@@ -996,10 +996,10 @@ index 7da4133fb29b0b223c162e7cb9a1de763abc04dc..d177163bcb6df0aa3f34da70e8e9e0ec
              flags,
              restorer: 0,
          }
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs b/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs w/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
 index aa11e6c5d5d82c09aa20787f7f7a24c5df219657..1216795ae93778b2470cc431243912d26a0c7f32 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/guest_ram.rs
 @@ -47,7 +47,7 @@ enum Held {
      Heap(Layout),
      /// A shared mapping of a memfd, which a dma-buf export of a fake buffer hands out again
@@ -1036,10 +1036,10 @@ index aa11e6c5d5d82c09aa20787f7f7a24c5df219657..1216795ae93778b2470cc431243912d2
              Held::Memfd(_) => {
                  // SAFETY: `ptr` and `len` are the mapping `shared` made, unmapped once, here; the
                  // descriptor closes as the region drops it.
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs w/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
 index b192be8f10596ceeef2025889552b2e28b29e3bc..512abf31232a3ea7328aaa3882023a99d6bca843 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/impls/device.rs
 @@ -1110,7 +1110,7 @@ fn new_pipeline<C: super::super::objects::Kind>(
  /// largest buffer, as any buffer's.
  ///
@@ -1058,10 +1058,10 @@ index b192be8f10596ceeef2025889552b2e28b29e3bc..512abf31232a3ea7328aaa3882023a99
  fn dma_buf_backing(_: &super::super::objects::World, _: u64) -> Backing {
      Backing::Fresh
  }
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs w/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
 index 3b17e6e6b46f09e21b5231a8c42596346ed57d0c..1029fad8caa05b49d1d533ab34a7c1a2a005b61a 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/impls/mod.rs
 @@ -225,7 +225,7 @@ pub enum Backing {
      /// Memory the fake made for a buffer whatever its storage: a dma-buf buffer's, which another
      /// API writes through its export, and whose `contents` stay NULL where its storage is
@@ -1080,10 +1080,10 @@ index 3b17e6e6b46f09e21b5231a8c42596346ed57d0c..1029fad8caa05b49d1d533ab34a7c1a2
          Backing::Region(r) => {
              let a = if storage >= 2 {
                  HostPtr::NULL
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs w/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
 index af8b67c802dc744da8a668f98526aa9a0e642776..7bcc56721a949e4c4a125c6d7de2c920eba027a5 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/impls/resource.rs
 @@ -259,7 +259,7 @@ impl Buffer<FakePlatform> for Fk<kind::Buffer> {
      /// device's work reads. `Err` for any other buffer, as the platform's default.
      ///
@@ -1093,10 +1093,10 @@ index af8b67c802dc744da8a668f98526aa9a0e642776..7bcc56721a949e4c4a125c6d7de2c920
      fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
          let (mem, length) = match &self.state().model {
              Model::Buffer(m) => (m.mem.clone(), m.length),
-diff --git a/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs b/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
+diff --git i/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs w/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
 index 467d0893593c1e7d38bbc1185cc5fcc5e99f412a..58c91ecda0b29d96c5ec12299d101d61f75fd936 100644
---- a/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
-+++ b/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
+--- i/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
++++ w/crates/reims-vgpu-vulkan/src/core/testkit/stand_in.rs
 @@ -637,7 +637,7 @@ mod tests {
      /// descriptor, of a private buffer with no host contents, are what a stand-in's dispatch reads
      /// from it. The export names the whole of the buffer's memfd as its dedicated allocation.
@@ -1106,10 +1106,10 @@ index 467d0893593c1e7d38bbc1185cc5fcc5e99f412a..58c91ecda0b29d96c5ec12299d101d61
      #[test]
      fn a_dma_buf_buffers_export_writes_the_bytes_its_dispatch_reads() {
          use std::os::unix::fs::FileExt as _;
-diff --git a/crates/reims-vgpu-vulkan/src/gpu/resource.rs b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
+diff --git i/crates/reims-vgpu-vulkan/src/gpu/resource.rs w/crates/reims-vgpu-vulkan/src/gpu/resource.rs
 index 19ec5b29004350bc4494aa818b529778d737fb91..66679b96622972b6860f43695f992c99575c7b2b 100644
---- a/crates/reims-vgpu-vulkan/src/gpu/resource.rs
-+++ b/crates/reims-vgpu-vulkan/src/gpu/resource.rs
+--- i/crates/reims-vgpu-vulkan/src/gpu/resource.rs
++++ w/crates/reims-vgpu-vulkan/src/gpu/resource.rs
 @@ -69,7 +69,7 @@ pub(crate) fn guest_bytes<'a>(
      unsafe { metal2vulkan_runtime::HostBytes::from_raw(range.ptr().as_ptr::<u8>(), length) }
  }
@@ -1140,10 +1140,10 @@ index 19ec5b29004350bc4494aa818b529778d737fb91..66679b96622972b6860f43695f992c99
                          -1,
                          0,
                      )
-diff --git a/crates/reims-vgpu-vulkan/src/host_gpus.rs b/crates/reims-vgpu-vulkan/src/host_gpus.rs
+diff --git i/crates/reims-vgpu-vulkan/src/host_gpus.rs w/crates/reims-vgpu-vulkan/src/host_gpus.rs
 index a770e8867315ab344e4cc53d60afa34d22e344d4..6d630b6080c06e99af55795b1638a11369f3504b 100644
---- a/crates/reims-vgpu-vulkan/src/host_gpus.rs
-+++ b/crates/reims-vgpu-vulkan/src/host_gpus.rs
+--- i/crates/reims-vgpu-vulkan/src/host_gpus.rs
++++ w/crates/reims-vgpu-vulkan/src/host_gpus.rs
 @@ -5,14 +5,14 @@
  //! ([`render_node_at`]). On Windows the GPU is opened by its DXGI adapter's LUID instead, which
  //! the rt platform's device answers (`rt_platform::HostGpu`).
@@ -1196,10 +1196,10 @@ index a770e8867315ab344e4cc53d60afa34d22e344d4..6d630b6080c06e99af55795b1638a113
  mod tests {
      use super::*;
  
-diff --git a/crates/reims-vgpu-vulkan/src/lib.rs b/crates/reims-vgpu-vulkan/src/lib.rs
+diff --git i/crates/reims-vgpu-vulkan/src/lib.rs w/crates/reims-vgpu-vulkan/src/lib.rs
 index fbb9df4f159d37a9514e3e35edf9d87b59b7294c..8b194a8c2daf9e6ae294df662df098657fe3f9e6 100644
---- a/crates/reims-vgpu-vulkan/src/lib.rs
-+++ b/crates/reims-vgpu-vulkan/src/lib.rs
+--- i/crates/reims-vgpu-vulkan/src/lib.rs
++++ w/crates/reims-vgpu-vulkan/src/lib.rs
 @@ -30,7 +30,7 @@ pub mod core;
  pub mod device_choice;
  pub mod exit_gate;
@@ -1209,10 +1209,10 @@ index fbb9df4f159d37a9514e3e35edf9d87b59b7294c..8b194a8c2daf9e6ae294df662df09865
  pub mod host_gpus;
  pub mod os;
  pub mod pacing;
-diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os.rs w/crates/reims-vgpu-vulkan/src/os.rs
 index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6bad45e5cb 100644
---- a/crates/reims-vgpu-vulkan/src/os.rs
-+++ b/crates/reims-vgpu-vulkan/src/os.rs
+--- i/crates/reims-vgpu-vulkan/src/os.rs
++++ w/crates/reims-vgpu-vulkan/src/os.rs
 @@ -25,11 +25,11 @@ pub(crate) mod compile_helper;
  /// device's reset waits for the GPU work committed before it (`reims-vgpu`'s graphics device's
  /// settle).
@@ -1296,10 +1296,10 @@ index 2377a576dae11010a55e3ada9306aa79acab8304..0a1bad855d5019f66f1d543b08b72c6b
  
  /// The rt platform's instance with `extensions`: on macOS with the Vulkan driver the platform
  /// runs there, Mesa's KosmicKrisp, which the process loads (`os/macos/rt_driver.rs`); elsewhere
-diff --git a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os/compile_helper.rs w/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 index 2e76789e6aa4cf6e939d72f4c8f5654df3e6125b..fdfa4b2cff304dccfbcfe3bb222a89c7f659c168 100644
---- a/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
-+++ b/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
+--- i/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
++++ w/crates/reims-vgpu-vulkan/src/os/compile_helper.rs
 @@ -117,7 +117,7 @@
  //! - Windows: nothing, as Windows has no core-file limit of a process's own; whether a crash
  //!   leaves a dump is Windows Error Reporting's, by the host's settings.
@@ -1318,10 +1318,10 @@ index 2e76789e6aa4cf6e939d72f4c8f5654df3e6125b..fdfa4b2cff304dccfbcfe3bb222a89c7
  use linux as host;
  #[cfg(target_os = "macos")]
  use macos as host;
-diff --git a/crates/reims-vgpu-vulkan/src/os/files.rs b/crates/reims-vgpu-vulkan/src/os/files.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os/files.rs w/crates/reims-vgpu-vulkan/src/os/files.rs
 index c4fd9f4f8ab4440f27d0b11a7b63e218788dc10f..f3f802315ac6e25858c9d5d211b670d977271206 100644
---- a/crates/reims-vgpu-vulkan/src/os/files.rs
-+++ b/crates/reims-vgpu-vulkan/src/os/files.rs
+--- i/crates/reims-vgpu-vulkan/src/os/files.rs
++++ w/crates/reims-vgpu-vulkan/src/os/files.rs
 @@ -89,7 +89,7 @@ impl PartialEq for Through {
  
  impl Through {
@@ -1367,10 +1367,10 @@ index c4fd9f4f8ab4440f27d0b11a7b63e218788dc10f..f3f802315ac6e25858c9d5d211b670d9
      pub(crate) fn file() -> Arc<HostFile> {
          let name = c"rvg-files-test";
          // SAFETY: a NUL-terminated name; the descriptor is owned from here on.
-diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os/linux.rs w/crates/reims-vgpu-vulkan/src/os/linux.rs
 index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682201a9c7e 100644
---- a/crates/reims-vgpu-vulkan/src/os/linux.rs
-+++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+--- i/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ w/crates/reims-vgpu-vulkan/src/os/linux.rs
 @@ -2,9 +2,9 @@
  //! calls over `mmap` ([`LinuxVm`]), whose views of the guest's pages map the files the backing
  //! table names (`files`), dma-bufs of host memory lent to the device (`device_lend`), what
@@ -1405,10 +1405,10 @@ index 6f2f0537d7833526e03ed4b7e3c2102f202e48d6..6080fe93ab81a0aba5f77d17ac95d682
  /// The clocks.
  pub type OsClock = LinuxClock;
  /// The threads.
-diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os/linux/threads.rs w/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc5be2c27e 100644
---- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
-+++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
+--- i/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
++++ w/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 @@ -110,6 +110,19 @@ mod tests {
  
      const WAIT: Duration = Duration::from_secs(10);
@@ -1429,10 +1429,10 @@ index 4a7af436e48a1b810b5f1980ae763120ae494ebf..af1ffe7bbcc2ccb72ab53910445404dc
      /// The running thread's name, as Linux keeps it.
      fn current_name() -> String {
          let mut buf = [0 as libc::c_char; 64];
-diff --git a/crates/reims-vgpu-vulkan/src/os/wsi.rs b/crates/reims-vgpu-vulkan/src/os/wsi.rs
+diff --git i/crates/reims-vgpu-vulkan/src/os/wsi.rs w/crates/reims-vgpu-vulkan/src/os/wsi.rs
 index cf991d982a1692368eb33bfbdabcae95fa63ee69..593da2946cbc972db9edbd5f8b3e8345c6c2a7de 100644
---- a/crates/reims-vgpu-vulkan/src/os/wsi.rs
-+++ b/crates/reims-vgpu-vulkan/src/os/wsi.rs
+--- i/crates/reims-vgpu-vulkan/src/os/wsi.rs
++++ w/crates/reims-vgpu-vulkan/src/os/wsi.rs
 @@ -6,9 +6,13 @@
  //! The instance takes each of the OS's surface extensions the loader lists (`crate::os`'s
  //! `WINDOW_SURFACE_EXTENSIONS`: on Linux Wayland's, XCB's and Xlib's, so a window opens over
@@ -1470,10 +1470,10 @@ index cf991d982a1692368eb33bfbdabcae95fa63ee69..593da2946cbc972db9edbd5f8b3e8345
  /// The device extensions that give present fences, preferred first, each with the instance
  /// extension it requires beside `VK_KHR_get_surface_capabilities2`.
  const PRESENT_FENCES: [(&CStr, &CStr); 2] = [
-diff --git a/crates/reims-vgpu-vulkan/src/pacing.rs b/crates/reims-vgpu-vulkan/src/pacing.rs
+diff --git i/crates/reims-vgpu-vulkan/src/pacing.rs w/crates/reims-vgpu-vulkan/src/pacing.rs
 index 6dbb93fa432764d0c7aea6b50d53ae68d58c89dd..cf7f137f8c86cc30c915bec3c1fa60742a05c396 100644
---- a/crates/reims-vgpu-vulkan/src/pacing.rs
-+++ b/crates/reims-vgpu-vulkan/src/pacing.rs
+--- i/crates/reims-vgpu-vulkan/src/pacing.rs
++++ w/crates/reims-vgpu-vulkan/src/pacing.rs
 @@ -155,7 +155,7 @@ pub fn presented(display: usize) {
  /// OS cuts the name it gives the thread (Linux, at 15 bytes); nothing elsewhere. Called first on a
  /// thread of ours whose name may be longer.
@@ -1483,10 +1483,10 @@ index 6dbb93fa432764d0c7aea6b50d53ae68d58c89dd..cf7f137f8c86cc30c915bec3c1fa6074
      crate::os::keep_thread_name();
  }
  
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform.rs w/crates/reims-vgpu-vulkan/src/rt_platform.rs
 index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c4ea9d517 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+--- i/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform.rs
 @@ -96,7 +96,7 @@ use crate::core::sync::Mutex;
  use crate::os::{OsClock, OsThreads, OsVm};
  
@@ -1496,10 +1496,23 @@ index abf4d60f458caf63e727853331bf8da7fa6af9a9..a83f7298190bf72530b215ccd0dee39c
  pub use buffer::import_host_block;
  pub use buffer::{KnownBlocks, RestoreFence, RtBuffer, import_known, pages_memory_kind};
  pub use command::RtCommandBuffer;
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a325020c3df16 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs w/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
+index 2de4fdfc97f7954f6793a17ca8a344af870c9a1a..f1e7818e238677db1db8717764844617fb234353 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/blit.rs
+@@ -145,7 +145,7 @@ impl RtBlitEncoder {
+             }
+             | BlitCmd::SynchronizeTexture { texture, .. } => {
+                 self.kept.takes().used(texture);
+-                self.kept.copies().add(texture.copied(), true);
++                self.kept.copies().texture(texture, true);
+                 (None, None)
+             }
+             BlitCmd::SynchronizeResource {
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs w/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..d3303ef116ac12c32dc919d6f7b11c04b78ede3d 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 @@ -1744,7 +1744,7 @@ pub(super) fn import_pages(
      // Held from before the pages' mappings are asked about, so no fold maps them through dma-bufs
      // before rt takes their pointer, nor while rt holds it.
@@ -1734,7 +1747,56 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
  }
  
  impl RtObj<RtBuffer> {
-@@ -4902,7 +4902,7 @@ mod tests {
+@@ -2805,7 +2805,7 @@ impl RtObj<RtBuffer> {
+         let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
+             made.new_texture(d, index, offset, bytes_per_row)
+         };
+-        self.texture_made(sel, descriptor, (offset, bytes_per_row), taken, over)
++        self.texture_made(sel, descriptor, (offset, bytes_per_row), taken, true, over)
+     }
+ 
+     /// rt's texture of a two-plane YCbCr format over plane 0 of the surface the buffer stands
+@@ -2825,7 +2825,14 @@ impl RtObj<RtBuffer> {
+         let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
+             made.new_ycbcr_texture(d, index, planes, conversion)
+         };
+-        self.texture_made(sel, descriptor, planes[0], texture::STORAGE_BITS, over)
++        self.texture_made(
++            sel,
++            descriptor,
++            planes[0],
++            texture::STORAGE_BITS,
++            false,
++            over,
++        )
+     }
+ 
+     /// The texture `over` makes of the buffer's rt buffer, rt's descriptor and its index, lying
+@@ -2836,6 +2843,7 @@ impl RtObj<RtBuffer> {
+         descriptor: &RtObj<TextureFields>,
+         (offset, bytes_per_row): (u64, u64),
+         taken: u64,
++        single_plane: bool,
+         over: impl FnOnce(
+             &rt::Buffer,
+             &rt::TextureDescriptor,
+@@ -2854,6 +2862,15 @@ impl RtObj<RtBuffer> {
+         let diag = |shape: &Shape| Made::over_buffer(made, shape, in_buffer);
+         let (desc, copied) = (descriptor.desc(), self.copied.as_ref());
+         let texture = texture::make_over(&self.device, sel, &desc, held, over, diag, copied);
++        if single_plane && copied.is_some()
++            && let Some(texture) = &texture
++        {
++            let bytes = texel_bytes(&desc, offset, bytes_per_row, self.byte_length());
++            let base = made.offset();
++            texture.set_copied_range(
++                base.saturating_add(bytes.start)..base.saturating_add(bytes.end),
++            );
++        }
+         self.lies_under(texture.as_ref(), &desc, offset, bytes_per_row);
+         texture
+     }
+@@ -4902,7 +4919,7 @@ mod tests {
      /// its `contents` the bytes; each release runs once rt freed its import, and the device then
      /// forgets its mapping. Where the device imports no dma-buf, the buffer is made over a copy,
      /// counted, and the test says so.
@@ -1743,7 +1805,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn dma_bufs_of_pages_on_vulkan() {
          use crate::core::num::ToU64 as _;
-@@ -5111,7 +5111,7 @@ mod tests {
+@@ -5111,7 +5128,7 @@ mod tests {
      /// made by the host, and not as too large for one dma-buf; its bytes are the pages the view
      /// shows, which a blit reads and writes. The device then makes buffers, and imports a run of
      /// pages, as before.
@@ -1752,7 +1814,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_of_two_runs_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5249,7 +5249,7 @@ mod tests {
+@@ -5249,7 +5266,7 @@ mod tests {
      /// whose bytes a blit reads and writes through the import. Its deallocator runs once rt freed
      /// the import, and the device then forgets it. Where the host makes no dma-buf (no udmabuf),
      /// the buffer is made over a copy, counted, and the test says so.
@@ -1761,7 +1823,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn a_region_span_imports_as_a_dma_buf_where_no_pointer_is_taken_on_vulkan() {
          let platform = RtPlatform::new();
-@@ -5344,7 +5344,7 @@ mod tests {
+@@ -5344,7 +5361,7 @@ mod tests {
      /// copy, counted as too large, copied and as no several dma-bufs imported. Its `contents` are
      /// the view, whose last page is the file's last run. Where the host makes no dma-buf, or
      /// udmabuf takes more runs than the test makes, unchecked.
@@ -1770,7 +1832,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_past_one_dma_buf_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5499,7 +5499,7 @@ mod tests {
+@@ -5499,7 +5516,7 @@ mod tests {
      /// no dma-buf went, each once; else by its pointer. Where rt refuses that pointer too (RADV's,
      /// of a file's pages), made over a copy, counted as refused and copied. Its bytes are the
      /// pages the view shows.
@@ -1779,7 +1841,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_whose_dma_buf_went_nowhere_count_why_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5572,7 +5572,7 @@ mod tests {
+@@ -5572,7 +5589,7 @@ mod tests {
      /// files again: by its pointer, or, where rt refuses that (RADV's, of a file's pages), as a
      /// dma-buf of the files behind them, or a copy, none counted as from its files. Its bytes are
      /// the pages the view shows. Where views are not mapped through dma-bufs here, unchecked.
@@ -1788,7 +1850,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_after_one_refused_through_dma_bufs_are_mapped_from_files_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5655,7 +5655,7 @@ mod tests {
+@@ -5655,7 +5672,7 @@ mod tests {
      /// behind them, or a copy, none counted as from its files. Nothing set views from their files
      /// for every view. Its bytes are the pages the view shows. Where the host makes no dma-buf, or
      /// udmabuf takes 4,096 runs or more, unchecked.
@@ -1797,7 +1859,7 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn views_past_one_dma_buf_are_mapped_from_files_where_none_several_bind_on_vulkan() {
          use crate::core::num::ToUsize as _;
-@@ -5736,7 +5736,7 @@ mod tests {
+@@ -5736,7 +5753,7 @@ mod tests {
      /// lies in a dma-buf's mapping, and one over a run of a file's pages, whose pointer goes
      /// first, are each made over a copy, counted as refused, copied, and as both refused once.
      /// Their `contents` are the pages. Where the host makes no dma-buf, unchecked.
@@ -1806,10 +1868,312 @@ index 449e4d6ed3f3620cac8ce76ace58951bd58c24b4..9b2b433e6aac1b53166dab07a20a3250
      #[test]
      fn imports_whose_dma_buf_and_pointer_rt_refuses_count_so_on_vulkan() {
          use crate::core::num::ToUsize as _;
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/command.rs w/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+index 33a13c76e609e8b00622a204a2193d41c695bb74..35f080ac64309fcfdaede4235c81fb475b64c658 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/command.rs
+@@ -1039,7 +1039,7 @@ impl Kept {
+             Use::Blitted => false,
+             Use::Rendered | Use::BlittedInto => true,
+         };
+-        self.4.add(texture.copied(), writes);
++        self.4.texture(texture, writes);
+     }
+ 
+     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
+@@ -1356,11 +1356,16 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     failure.completed(made.error());
+                 }),
+             );
++            let unbound_reads = self.rt.has_unbound_reads();
++            let unbound_writes = self.rt.has_unbound_writes();
+             let escaped = match self.escapes.get() {
+-                Some(escapes) => self.kept.copies().escaped(escapes),
+-                None => Vec::new(),
++                Some(escapes) if unbound_reads || unbound_writes => {
++                    self.kept.copies().escaped(escapes, unbound_writes)
++                }
++                _ => Vec::new(),
+             };
+-            let copies = self.kept.copies().take();
++            let mut copies = self.kept.copies().take();
++            super::copied::prune_unwritten(&mut copies, &self.rt);
+             let merges = super::copied::writes(&copies);
+             let flights = Arc::clone(&self.failure.loss.flights);
+             if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
+@@ -1393,7 +1398,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
+                     card.clone(),
+                     settles,
+                 ))?;
+-                super::copied::declare(&self.rt, &escaped)?;
++                if unbound_writes {
++                    super::copied::declare(&self.rt, &escaped)?;
++                }
+                 super::copied::copy_in(&copies);
+                 self.kept.takes().take(&self.device);
+                 // Not complete until its first completed handler runs, which a refusal never runs.
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+index 0814291e0c1513aeadbd17a119abafa962e4e633..e1f89516708590a3ee5c94d42aa05cf9b2ed35fb 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -476,7 +476,7 @@ pub(super) unsafe fn import(
+     kind: Kind,
+     release: NoCopyDeallocator,
+ ) -> Result<rt::Block, Uncopied> {
+-    let block = (device.take_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
++    let block = (device.take_tracked_block(rt::MemoryClass::Shared, len)).map_err(Uncopied::Rt)?;
+     let copy = block.contents.ok_or(Uncopied::Unmapped)?;
+     let (id, taken, cap) = (block.id, block.clone(), block.len.to_usize());
+     // SAFETY: the caller's; the block's `cap` bytes from `copy` are rt's mapping of it, 64 KiB
+@@ -484,6 +484,7 @@ pub(super) unsafe fn import(
+     // holds.
+     let copied = unsafe { Copied::new(pages, len.to_usize(), kind, (copy, cap, Some(block))) };
+     let mut copied = copied.ok_or(Uncopied::NoMemory)?;
++    let _ = taken.host_writes_done(0, taken.len);
+     if kind == Kind::Drops {
+         copied.why = crate::core::platform::values::pages_why();
+     }
+@@ -563,7 +564,7 @@ pub(super) struct CopyUse {
+ /// The most byte ranges of a copy a command buffer's uses keep apart ([`Ranges`]): a range apart
+ /// from that many takes every byte of the copy, so a sync goes through at most as many runs of
+ /// chunks, plus one for the other side's.
+-const MAX_RANGES: usize = 16;
++const MAX_RANGES: usize = 128;
+ 
+ /// The bytes of a copy a command buffer's uses reach, for reading or for writing ([`CopyUse`]).
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -725,16 +726,30 @@ impl Used {
+         });
+     }
+ 
++    /// The command buffer uses `texture`, in a use that can write it where `writes`: its copy's
++    /// exact byte range where known (single-plane buffer textures and their views), else the whole
++    /// copy.
++    pub(super) fn texture(&self, texture: &super::texture::RtTexture, writes: bool) {
++        let Some(copied) = texture.copied() else {
++            return;
++        };
++        if let Some(range) = texture.copied_range() {
++            self.add_ranges(copied, writes, 0, std::iter::once(range.clone()));
++        } else {
++            self.add(Some(copied), writes);
++        }
++    }
++
+     /// The command buffer uses `buffer` where its work can write it (bound to a shader's slot, a
+-    /// synchronize): its copy, where it lies over one.
++    /// synchronize): its byte range in its copy, where it lies over one.
+     pub(super) fn buffer(&self, buffer: &RtBuffer) {
+-        self.add(buffer.copied(), true);
++        self.buffer_ranges(buffer, true, std::iter::once(0..buffer.byte_length()));
+     }
+ 
+     /// The command buffer's work reads `buffer` alone (as indices, as an indirect or tessellation
+-    /// factor buffer): its copy, where it lies over one.
++    /// factor buffer): its byte range in its copy, where it lies over one.
+     pub(super) fn buffer_read(&self, buffer: &RtBuffer) {
+-        self.add(buffer.copied(), false);
++        self.buffer_ranges(buffer, false, std::iter::once(0..buffer.byte_length()));
+     }
+ 
+     /// The command buffer uses `heap`, whose resources its work can write: its copy, where it lies
+@@ -749,8 +764,10 @@ impl Used {
+     pub(super) fn resource(&self, resource: &ResourceRef<'_, RtPlatform>, usage: u64) {
+         let reads_alone = usage != 0 && usage & !(USAGE_READ | USAGE_SAMPLE) == 0;
+         match resource {
+-            ResourceRef::Buffer(buffer) => self.add(buffer.copied(), !reads_alone),
+-            ResourceRef::Texture(texture) => self.add(texture.copied(), !reads_alone),
++            ResourceRef::Buffer(buffer) => {
++                self.buffer_ranges(buffer, !reads_alone, std::iter::once(0..buffer.byte_length()));
++            }
++            ResourceRef::Texture(texture) => self.texture(texture, !reads_alone),
+             ResourceRef::Icb(_) => {}
+         }
+     }
+@@ -761,11 +778,12 @@ impl Used {
+     pub(super) fn escaped(
+         &self,
+         escapes: &crate::core::platform::command::EscapedCopies,
++        writes: bool,
+     ) -> Vec<Arc<Copied>> {
+         let mut escaped = Vec::new();
+         for copy in escapes.copies() {
+             if let Ok(copied) = copy.downcast::<Copied>() {
+-                self.add(Some(&copied), true);
++                self.add(Some(&copied), writes);
+                 escaped.push(copied);
+             }
+         }
+@@ -804,6 +822,27 @@ pub(super) fn declare(
+     Ok(())
+ }
+ 
++/// Downgrades conservative write marks in `copies` to reads when `commands` proves the GPU cannot
++/// write the copy's host-tracked block (for example, a buffer bound to a read-only vertex/fragment
++/// shader slot). CPU writes are still copied in; completion `merge_back` is skipped.
++pub(super) fn prune_unwritten(copies: &mut [CopyUse], commands: &rt::CommandBuffer) {
++    for u in copies {
++        if !u.writes.is_empty()
++            && let Some(block) = u.copied.block()
++            && !commands.writes_tracked_block(block.id)
++        {
++            match std::mem::replace(&mut u.writes, Ranges::EMPTY) {
++                Ranges::All => u.reads = Ranges::All,
++                Ranges::Known(ranges) => {
++                    for range in ranges {
++                        u.reads.add(range);
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// Whether the completion of the command buffer that uses `copies` has one to sync
+ /// ([`merging`]): a use that can write a copy whose GPU writes reach its pages, which it merges
+ /// back, or one of unchanging pages, which it writes again. A copy of other read-only pages is
+@@ -1130,29 +1169,43 @@ impl Copied {
+             Kind::Unchanging { .. } => return (0, 0),
+         }
+         let mut base = self.base.lock();
+-        let mut now = [0_u64; WORDS];
+         let mut written = 0;
+         let mut scanned = 0;
++        let mut dirty_run: Option<(u64, u64)> = None;
+         let base = base.as_chunks_mut::<WORDS>().0;
+         for chunk in chunks.flatten() {
+             scanned += CHUNK.to_u64();
+             let was = &mut base[chunk];
+             let at = chunk * CHUNK;
+-            // SAFETY: the chunk lies in the pages, mapped until the copy goes (`new`'s contract).
+-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut now) };
++            // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
++            let now = unsafe { read_chunk(self.home, at) };
+             if now == *was {
+                 continue;
+             }
+             for (i, (now, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+                 if now != was {
+-                    // SAFETY: the word lies in the copy's first bytes, the length of the pages,
+-                    // 8-aligned as the copy is.
+-                    let to = unsafe { self.copy.as_ptr().add(at + 8 * i) };
++                    // SAFETY: the word lies in the copy's first bytes, 8-aligned.
++                    let to = unsafe { self.copy.as_ptr().add(at + i * 8) };
+                     // SAFETY: as above.
+                     written += unsafe { store(to, *now, *was, None) };
+                     *was = *now;
+                 }
+             }
++            let start = at.to_u64();
++            let end = (at + CHUNK).to_u64();
++            match dirty_run {
++                Some((s, e)) if e == start => dirty_run = Some((s, end)),
++                Some((s, e)) => {
++                    if let Some(block) = &self.block {
++                        let _ = block.host_writes_done(s, e);
++                    }
++                    dirty_run = Some((start, end));
++                }
++                None => dirty_run = Some((start, end)),
++            }
++        }
++        if let (Some((s, e)), Some(block)) = (dirty_run, &self.block) {
++            let _ = block.host_writes_done(s, e);
+         }
+         (written, scanned)
+     }
+@@ -1199,6 +1252,9 @@ impl Copied {
+                     past - at,
+                 );
+             }
++            if let Some(block) = &self.block {
++                let _ = block.host_writes_done(at.to_u64(), past.to_u64());
++            }
+             written += (past - at).to_u64();
+         }
+         (written, written)
+@@ -1208,7 +1264,6 @@ impl Copied {
+     /// still are the base's, and the base takes the copy's: the bytes written.
+     fn merge_back(&self, chunks: impl Iterator<Item = Range<usize>>) -> (u64, u64) {
+         let mut base = self.base.lock();
+-        let (mut gpu, mut cpu) = ([0_u64; WORDS], [0_u64; WORDS]);
+         let mut written = 0;
+         let mut scanned = 0;
+         let base = base.as_chunks_mut::<WORDS>().0;
+@@ -1216,18 +1271,18 @@ impl Copied {
+             scanned += CHUNK.to_u64();
+             let was = &mut base[chunk];
+             let at = chunk * CHUNK;
+-            // SAFETY: the chunk lies in the copy's first bytes, the length of the pages.
+-            unsafe { read_chunk(self.copy.as_ptr().add(at), &mut gpu) };
++            // SAFETY: the chunk lies in the copy's first bytes (`new`'s contract).
++            let gpu = unsafe { read_chunk(self.copy, at) };
+             if gpu == *was {
+                 continue;
+             }
+-            // SAFETY: the chunk lies in the pages, mapped until the copy goes.
+-            unsafe { read_chunk(self.home.as_ptr().add(at), &mut cpu) };
++            // SAFETY: the chunk lies in the mapped pages (`new`'s contract).
++            let cpu = unsafe { read_chunk(self.home, at) };
+             let words = gpu.iter().zip(cpu.iter()).zip(was.iter_mut());
+             for (i, ((gpu, cpu), was)) in words.enumerate() {
+                 if gpu != was {
+                     // SAFETY: the word lies in the pages, 8-aligned as they are.
+-                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++                    let to = unsafe { self.home.as_ptr().add(at + i * 8) };
+                     // SAFETY: as above.
+                     written += unsafe { store(to, *gpu, *was, Some(*cpu)) };
+                     *was = *gpu;
+@@ -1250,19 +1305,26 @@ impl Copied {
+         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
+         // read.
+         unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
++        if let Some(block) = &self.block {
++            let _ = block.host_writes_done(0, self.len.to_u64());
++        }
+         self.len.to_u64()
+     }
+ }
+ 
+-/// The chunk at `from` read into `into` with a raw copy, as memory others write at any time is
+-/// read.
++/// Reads the `CHUNK` bytes at `at` from `base` with a raw copy (the module's docs, "Compared a
++/// chunk at a time").
+ ///
+ /// # Safety
+ ///
+-/// `from` is `CHUNK` readable bytes.
+-unsafe fn read_chunk(from: *const u8, into: &mut [u64; WORDS]) {
+-    // SAFETY: the caller's, and `into` is `CHUNK` bytes of the caller's own.
+-    unsafe { std::ptr::copy_nonoverlapping(from, into.as_mut_ptr().cast::<u8>(), CHUNK) };
++/// The `CHUNK` bytes from `base.add(at)` are mapped readable.
++unsafe fn read_chunk(base: NonNull<u8>, at: usize) -> [u64; WORDS] {
++    let mut chunk = [0_u64; WORDS];
++    // SAFETY: the caller's; `chunk` is `CHUNK` writable bytes.
++    unsafe {
++        std::ptr::copy_nonoverlapping(base.as_ptr().add(at), chunk.as_mut_ptr().cast::<u8>(), CHUNK);
++    }
++    chunk
+ }
+ 
+ /// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs w/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+index 0f92fda5a33c801faf7d563863bb2de4a76e3006..79463af1ad052546c3eb2d66d23469048ab5822b 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/descriptor.rs
+@@ -573,7 +573,7 @@ impl PassFields {
+         let attachments = (pass.colors.iter()).chain([&pass.depth, &pass.stencil]);
+         for a in attachments {
+             for texture in [&a.texture, &a.resolve_texture].into_iter().flatten() {
+-                used.add(texture.copied(), true);
++                used.texture(texture, true);
+             }
+         }
+         if let Some(buffer) = &pass.visibility_result_buffer {
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/device.rs w/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7ff4fde4e6 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 @@ -1591,7 +1591,7 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
      let device = rt::Device::new(physical, options)?;
      // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
@@ -1819,10 +2183,10 @@ index 07e0599adbf9df4691d9915e3c820556a5904f78..43791541588e4808cc7fb0942771ca7f
      crate::os::learn_dma_buf_granule(device.dma_buf_granule());
      let present_fences =
          fences.is_some_and(|name| (device.extensions().iter()).any(|n| n.as_c_str() == name));
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs w/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
 index c6f580b38d4c59dc0276d7805a0e8ccd854a147f..50ee1e64a812894fdd8c619f484e8c773c6dc34e 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/stage.rs
 @@ -194,6 +194,11 @@ fn helper_run(uuid: [u8; 16]) -> Result<HelperRun, String> {
      let exe = std::env::current_exe().map_err(|e| format!("the process's executable: {e}"))?;
      let name = format!("{HELPER}{}", std::env::consts::EXE_SUFFIX);
@@ -1835,10 +2199,10 @@ index c6f580b38d4c59dc0276d7805a0e8ccd854a147f..50ee1e64a812894fdd8c619f484e8c77
      if !program.is_file() {
          return Err(format!("{} is not there", program.display()));
      }
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs w/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
 index 5e2eb41fb1e644af6c4068ca2bba1945c7d59c10..6be7e1ded2071f31d502a6b455cc931e4c6893bd 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
 @@ -6,9 +6,12 @@
  //! copied.
  //!
@@ -2007,11 +2371,63 @@ index 5e2eb41fb1e644af6c4068ca2bba1945c7d59c10..6be7e1ded2071f31d502a6b455cc931e
                  color_space: COLOR_SPACE,
              };
              // SAFETY: the command's out pointers, `formats` of `*count` entries where given.
-diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..1012851474a114cf091346ce97f9c98a72d78acc 100644
---- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-+++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-@@ -1053,18 +1053,24 @@ pub(super) fn drawable(
+diff --git i/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs w/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..f17519b3f2a63e6187616803b49630f4fb111e76 100644
+--- i/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
++++ w/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
+@@ -305,6 +305,9 @@ pub struct RtTexture {
+     /// The copy of host pages it lies over, a buffer's or a heap's, and a view's of one
+     /// (`super::copied`); unset for any other.
+     copied: OnceLock<Arc<Copied>>,
++    /// The byte range within `copied` this texture's texels span (single-plane buffer textures and
++    /// their views); unset falls back to syncing the whole copy.
++    copied_range: OnceLock<Range<u64>>,
+     /// The buffer it lies over and which bytes of it, and a view's of one: what the recorder
+     /// writes for it ([`crate::recorder`]); unset for any other.
+     over: OnceLock<(Weak<RtBuffer>, Range<u64>)>,
+@@ -455,6 +458,17 @@ impl RtTexture {
+         self.copied.get()
+     }
+ 
++    /// The exact byte range within `copied` this texture spans, if known.
++    pub(super) fn copied_range(&self) -> Option<&Range<u64>> {
++        self.copied_range.get()
++    }
++
++    /// Records the exact byte range within `copied` this texture spans: once, as the buffers'
++    /// piece makes it.
++    pub(super) fn set_copied_range(&self, range: Range<u64>) {
++        let _ = self.copied_range.set(range);
++    }
++
+     /// Whether a shader can write it, bound to a slot: of shader-write or shader-atomic usage,
+     /// which `Unknown` answers too (the module's docs, "Answers"). rt makes a texture of no
+     /// such usage with no storage usage, so no shader writes it (`super::copied`'s docs).
+@@ -629,6 +643,7 @@ impl RtObj<RtTexture> {
+             made: Made::view(&self.made, format_raw, first),
+             tiled: self.tiled.clone(),
+             copied: self.copied.clone(),
++            copied_range: self.copied_range.clone(),
+             over: self.over.clone(),
+             held: match self.held.get() {
+                 Some(buffer) => OnceLock::from(buffer.clone_ref()),
+@@ -980,6 +995,7 @@ fn answered(
+         made: diag(&shape),
+         tiled: OnceLock::new(),
+         copied: OnceLock::new(),
++        copied_range: OnceLock::new(),
+         over: OnceLock::new(),
+         held: OnceLock::new(),
+     })
+@@ -1046,6 +1062,7 @@ pub(super) fn drawable(
+         made,
+         tiled: OnceLock::new(),
+         copied: OnceLock::new(),
++        copied_range: OnceLock::new(),
+         over: OnceLock::new(),
+         held: OnceLock::new(),
+     });
+@@ -1053,18 +1070,24 @@ pub(super) fn drawable(
      drawable
  }
  
@@ -2048,10 +2464,10 @@ index 32c07c5e29a1e2a20c79f2960cf88a68c7cc942b..1012851474a114cf091346ce97f9c98a
      d.usage = rt::TextureUsage::RENDER_TARGET;
      d.storage_mode = rt::StorageMode::Private;
      d
-diff --git a/crates/reims-vgpu-vulkan/src/swapchain.rs b/crates/reims-vgpu-vulkan/src/swapchain.rs
+diff --git i/crates/reims-vgpu-vulkan/src/swapchain.rs w/crates/reims-vgpu-vulkan/src/swapchain.rs
 index fd70b97577f672a72dee357ae2d6cd276a04946e..d09a6de9270118971ef45ac74a9205735d30283e 100644
---- a/crates/reims-vgpu-vulkan/src/swapchain.rs
-+++ b/crates/reims-vgpu-vulkan/src/swapchain.rs
+--- i/crates/reims-vgpu-vulkan/src/swapchain.rs
++++ w/crates/reims-vgpu-vulkan/src/swapchain.rs
 @@ -1,15 +1,20 @@
 -//! What a display window's swapchain takes of the window system's rules, on Linux, Windows and
 -//! macOS: the surface's format, the present mode and the images asked for, the size, the take of
@@ -2201,10 +2617,10 @@ index fd70b97577f672a72dee357ae2d6cd276a04946e..d09a6de9270118971ef45ac74a920573
      /// The images take the input attachment usage where the surface lists it, and not where it
      /// does not; never a usage the surface does not list, nor one the swapchain does not ask
      #[test]
-diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+diff --git i/crates/reims-vgpu-window/src/lib.rs w/crates/reims-vgpu-window/src/lib.rs
 index 1563ca4e0d360c398967f91967aeacc7154dc5b5..f04d25411b729b749bc7673ac1c9c7fa30533d54 100644
---- a/crates/reims-vgpu-window/src/lib.rs
-+++ b/crates/reims-vgpu-window/src/lib.rs
+--- i/crates/reims-vgpu-window/src/lib.rs
++++ w/crates/reims-vgpu-window/src/lib.rs
 @@ -6,7 +6,9 @@
  //! on Linux and Windows an SDL3 window per display, on Wayland or X11, or Win32, whose Vulkan
  //! swapchain the frame is drawn into the same way, on the runtime's own device. On macOS's Vulkan platform the frame goes
@@ -2250,10 +2666,10 @@ index 1563ca4e0d360c398967f91967aeacc7154dc5b5..f04d25411b729b749bc7673ac1c9c7fa
  pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
  pub use screens::HostScreen;
  
-diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+diff --git i/crates/reims-vgpu-window/src/native.rs w/crates/reims-vgpu-window/src/native.rs
 index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb51096319df0168a 100644
---- a/crates/reims-vgpu-window/src/native.rs
-+++ b/crates/reims-vgpu-window/src/native.rs
+--- i/crates/reims-vgpu-window/src/native.rs
++++ w/crates/reims-vgpu-window/src/native.rs
 @@ -12,7 +12,12 @@
  //!   the SDL thread's side in `native/sdl_thread/sdl.rs`, and what each OS adds in its own file
  //!   (`native/linux.rs`: the window system the windows open through, and the GPU a Wayland
@@ -2280,11 +2696,11 @@ index 25aa5744c6e51625255388ffc275e887c384a6bc..6421aaa3417b18763fad31ecb5109631
  #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
  pub(crate) use macos::sdl as sdl_os;
  #[cfg(target_os = "macos")]
-diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
+diff --git i/crates/reims-vgpu-window/src/native/android.rs w/crates/reims-vgpu-window/src/native/android.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f704147f5
 --- /dev/null
-+++ b/crates/reims-vgpu-window/src/native/android.rs
++++ w/crates/reims-vgpu-window/src/native/android.rs
 @@ -0,0 +1,354 @@
 +//! The window on Android: the host's own `ANativeWindow`, which a display is drawn into through
 +//! a Vulkan swapchain over it.
@@ -2640,10 +3056,10 @@ index 0000000000000000000000000000000000000000..6f7df92b5f0003349e333bb62569528f
 +        .into_iter()
 +        .collect()
 +}
-diff --git a/crates/reims-vgpu-window/src/told.rs b/crates/reims-vgpu-window/src/told.rs
+diff --git i/crates/reims-vgpu-window/src/told.rs w/crates/reims-vgpu-window/src/told.rs
 index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4dc3ca326 100644
---- a/crates/reims-vgpu-window/src/told.rs
-+++ b/crates/reims-vgpu-window/src/told.rs
+--- i/crates/reims-vgpu-window/src/told.rs
++++ w/crates/reims-vgpu-window/src/told.rs
 @@ -90,7 +90,7 @@ pub(crate) fn not_opened(display: u64) {
  
  /// No window opens, for `why`.
@@ -2653,10 +3069,10 @@ index af1fd2c36d254be7fd19ad4191bd177f13df541b..22c6b22ef6065cb06ad24eb69f7365c4
      expect(dead_code, reason = "only SDL's UI thread chooses a window system")
  )]
  pub(crate) fn none(why: &str) {
-diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e746bd12a 100644
---- a/crates/reims-vgpu/src/graphics.rs
-+++ b/crates/reims-vgpu/src/graphics.rs
+diff --git i/crates/reims-vgpu/src/graphics.rs w/crates/reims-vgpu/src/graphics.rs
+index 323eae85200036f6aad97056e62fc5b401729ee7..73c93a583f585b0773b4cc375da8d0f5a71fdac8 100644
+--- i/crates/reims-vgpu/src/graphics.rs
++++ w/crates/reims-vgpu/src/graphics.rs
 @@ -188,16 +188,16 @@ mod compile;
  mod completion;
  mod create_waits;
@@ -2695,10 +3111,38 @@ index 323eae85200036f6aad97056e62fc5b401729ee7..e46c9a0882257cf91aff07fb7ec36f4e
  }
  
  /// A graphics device's callbacks. `raise_interrupt` is called on the thread that posts the event
-diff --git a/crates/reims-vgpu/src/graphics/av1.rs b/crates/reims-vgpu/src/graphics/av1.rs
+@@ -4909,9 +4909,25 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+     /// lets what waits for it go on: the command buffers that name it, the `ICB_WRITE`s,
+     /// `ICB_SLOTS` and `ICB_SLOTS_IN_PAGES` that set it, and the `FUNCTION_HANDLE_CREATE`s and
+     /// `FUNCTION_TABLE_CREATE`s that name its state.
+-    fn settle(&self, compiled: CompiledPipeline<P>, creating: Creating, poster: &CompletionPoster) {
++    fn settle(
++        self: &Arc<Self>,
++        compiled: CompiledPipeline<P>,
++        creating: Creating,
++        poster: &CompletionPoster,
++    ) {
+         self.post_reply(&compiled, creating, poster);
+-        self.store_made(compiled, creating);
++        if compiled.is_refused() {
++            self.store_made(compiled, creating);
++            return;
++        }
++        let me = Arc::clone(self);
++        let finish = move || {
++            entry::run(|_| me.store_made(compiled, creating));
++        };
++        let of = CompileOf::new(CompileKind::Finish, creating.obj_id);
++        if let Err(finish) = self.pool.submit(of, Box::new(finish)) {
++            finish();
++        }
+     }
+ 
+     /// The reply step of a create's settling ([`Self::settle`]): logs the refusal of `compiled`,
+diff --git i/crates/reims-vgpu/src/graphics/av1.rs w/crates/reims-vgpu/src/graphics/av1.rs
 index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06dcb2f2bb9 100644
---- a/crates/reims-vgpu/src/graphics/av1.rs
-+++ b/crates/reims-vgpu/src/graphics/av1.rs
+--- i/crates/reims-vgpu/src/graphics/av1.rs
++++ w/crates/reims-vgpu/src/graphics/av1.rs
 @@ -12,7 +12,7 @@
  
  use reims_vgpu_video::paravirt;
@@ -2753,10 +3197,209 @@ index 460a0aca8ea4e63df687d256f2da91ae5a4093ab..ebd8d332931d4366ad3a124516f5d06d
      fn a_stream_past_the_arms_depth_size_or_subsampling_is_declined() {
          assert_eq!(declines("A", Some(ARM), &stream(8, 1, 1920, 1080)), None);
          assert_eq!(declines("A", Some(ARM), &stream(10, 1, 8192, 4352)), None);
-diff --git a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+diff --git i/crates/reims-vgpu/src/graphics/compile.rs w/crates/reims-vgpu/src/graphics/compile.rs
+index 026af6f8799446f946464dbe5bd37122d7ffc29e..e557cdd50b0937518518343d983fc9d9ba543863 100644
+--- i/crates/reims-vgpu/src/graphics/compile.rs
++++ w/crates/reims-vgpu/src/graphics/compile.rs
+@@ -139,7 +139,7 @@ use reims_vgpu_vulkan::exit_gate;
+ use zerocopy::FromBytes;
+ 
+ /// The most compile threads a device runs.
+-const MAX_THREADS: usize = 4;
++const MAX_THREADS: usize = 6;
+ 
+ /// The target of each compile's line.
+ const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
+@@ -166,6 +166,8 @@ pub(crate) enum CompileKind {
+     Library,
+     /// A `RENDER_PIPELINE_CREATE` or a `COMPUTE_PIPELINE_CREATE`.
+     Pipeline,
++    /// The driver pipeline creation (`finish_pipeline`) and table store of a replied pipeline.
++    Finish,
+     /// One dispatch of a `COMMAND_BUFFER`'s pre-pass, made ahead of its walk
+     /// ([`super::decode::prepass`]): its object is the command buffer.
+     Prepass,
+@@ -276,6 +278,7 @@ struct Queued {
+ struct ContextQueue {
+     libraries: VecDeque<Queued>,
+     pipelines: VecDeque<Queued>,
++    finishes: VecDeque<Queued>,
+     prepasses: VecDeque<Queued>,
+ }
+ 
+@@ -284,6 +287,7 @@ impl ContextQueue {
+         match kind {
+             CompileKind::Library => &mut self.libraries,
+             CompileKind::Pipeline => &mut self.pipelines,
++            CompileKind::Finish => &mut self.finishes,
+             CompileKind::Prepass => &mut self.prepasses,
+         }
+     }
+@@ -292,12 +296,13 @@ impl ContextQueue {
+         match kind {
+             CompileKind::Library => !self.libraries.is_empty(),
+             CompileKind::Pipeline => !self.pipelines.is_empty(),
++            CompileKind::Finish => !self.finishes.is_empty(),
+             CompileKind::Prepass => !self.prepasses.is_empty(),
+         }
+     }
+ 
+     fn len(&self) -> usize {
+-        self.libraries.len() + self.pipelines.len() + self.prepasses.len()
++        self.libraries.len() + self.pipelines.len() + self.finishes.len() + self.prepasses.len()
+     }
+ 
+     fn is_empty(&self) -> bool {
+@@ -315,10 +320,11 @@ struct PoolState {
+     turns: VecDeque<u32>,
+     /// The compiles each context has running, its pre-passes' not among them.
+     running: HashMap<u32, usize>,
+-    /// The pre-passes' makes running, and the most that run at once: one thread fewer than the
+-    /// pool's, one at the least.
+-    prepasses_running: usize,
+-    prepasses_most: usize,
++    /// The background makes (pipeline finishes and pre-passes) running, and the most that run at
++    /// once: one thread fewer than the pool's, one at the least, so one thread stays free for
++    /// library and pipeline create replies.
++    background_running: usize,
++    background_most: usize,
+     /// The context that owns the scanout, whose compiles go first.
+     favoured: Option<u32>,
+     /// The pool is gone (or stopped): the threads end once nothing waits.
+@@ -343,7 +349,9 @@ impl PoolState {
+             CompileKind::Library
+         } else if waits(CompileKind::Pipeline) {
+             CompileKind::Pipeline
+-        } else if self.prepasses_running < self.prepasses_most {
++        } else if self.background_running < self.background_most && waits(CompileKind::Finish) {
++            CompileKind::Finish
++        } else if self.background_running < self.background_most && waits(CompileKind::Prepass) {
+             CompileKind::Prepass
+         } else {
+             return None;
+@@ -366,7 +374,7 @@ impl PoolState {
+             self.turns.push_back(context);
+         }
+         match kind {
+-            CompileKind::Prepass => self.prepasses_running += 1,
++            CompileKind::Finish | CompileKind::Prepass => self.background_running += 1,
+             _ => *self.running.entry(context).or_default() += 1,
+         }
+         #[cfg(test)]
+@@ -377,8 +385,8 @@ impl PoolState {
+     /// A compile of `kind` of `context` ended: the context goes to the back of the turns, behind
+     /// those that waited while it ran.
+     fn ended(&mut self, context: u32, kind: CompileKind) {
+-        if kind == CompileKind::Prepass {
+-            self.prepasses_running = self.prepasses_running.saturating_sub(1);
++        if matches!(kind, CompileKind::Finish | CompileKind::Prepass) {
++            self.background_running = self.background_running.saturating_sub(1);
+         } else if let Some(n) = self.running.get_mut(&context) {
+             *n -= 1;
+             if *n == 0 {
+@@ -463,7 +471,7 @@ impl CompilePool {
+             }
+         }
+         let mut state = shared.state.lock();
+-        state.prepasses_most = started.saturating_sub(1).max(1);
++        state.background_most = started.saturating_sub(1).max(1);
+         if started == 0 {
+             log::warn!(
+                 target: "reims_vgpu::graphics",
+@@ -588,7 +596,7 @@ impl CompilePool {
+         let mut state = self.shared.state.lock();
+         while state.waiting() > 0
+             || state.running.values().copied().sum::<usize>() > 0
+-            || state.prepasses_running > 0
++            || state.background_running > 0
+         {
+             self.shared.waiting.wait(&mut state);
+         }
+@@ -627,6 +635,7 @@ fn kind_name(kind: CompileKind) -> &'static str {
+     match kind {
+         CompileKind::Library => "library",
+         CompileKind::Pipeline => "pipeline",
++        CompileKind::Finish => "pipeline finish",
+         CompileKind::Prepass => "command buffer's dispatch made ahead",
+     }
+ }
+@@ -1440,4 +1449,72 @@ mod tests {
+                 .is_err()
+         );
+     }
++
++    /// Background `Finish` jobs cap at `threads - 1` so a `Pipeline` create reply still starts
++    /// immediately on the reserved thread, and `Finish` jobs run ahead of `Prepass` jobs
++    #[test]
++    fn finishes_leave_a_thread_free_for_pipeline_creates() {
++        let pool = pool(3);
++        let (release_tx, release_rx) = mpsc::channel::<()>();
++        let release_rx = Arc::new(Mutex::new(release_rx));
++        let (entered_tx, entered_rx) = mpsc::channel::<&'static str>();
++        for (i, label) in [(1, "f1"), (2, "f2")] {
++            let entered = entered_tx.clone();
++            let rx = Arc::clone(&release_rx);
++            let job: CompileJob = Box::new(move || {
++                entered.send(label).unwrap();
++                let _ = rx.lock().recv();
++            });
++            assert!(
++                pool.submit(CompileOf::new(CompileKind::Finish, obj(1, i)), job)
++                    .is_ok()
++            );
++        }
++        let wait = Duration::from_secs(5);
++        let mut entered = vec![
++            entered_rx.recv_timeout(wait).unwrap(),
++            entered_rx.recv_timeout(wait).unwrap(),
++        ];
++        entered.sort();
++        assert_eq!(entered, ["f1", "f2"]);
++
++        // A third Finish must wait while both background slots are occupied, whereas a Pipeline
++        // create takes the reserved third thread immediately.
++        let (extra_tx, extra_rx) = mpsc::channel::<&'static str>();
++        let tx = extra_tx.clone();
++        assert!(
++            pool.submit(
++                CompileOf::new(CompileKind::Finish, obj(1, 3)),
++                Box::new(move || tx.send("f3").unwrap()),
++            )
++            .is_ok()
++        );
++        let tx = extra_tx.clone();
++        assert!(
++            pool.submit(
++                CompileOf::new(CompileKind::Prepass, obj(1, 4)),
++                Box::new(move || tx.send("p1").unwrap()),
++            )
++            .is_ok()
++        );
++        let (pipe_tx, pipe_rx) = mpsc::channel::<&'static str>();
++        assert!(
++            pool.submit(
++                CompileOf::new(CompileKind::Pipeline, obj(1, 5)),
++                Box::new(move || pipe_tx.send("pipeline").unwrap()),
++            )
++            .is_ok()
++        );
++        assert_eq!(pipe_rx.recv_timeout(wait).unwrap(), "pipeline");
++        assert!(
++            extra_rx.try_recv().is_err(),
++            "third background job must not take the reserved create thread"
++        );
++
++        release_tx.send(()).unwrap();
++        release_tx.send(()).unwrap();
++        // Finish runs ahead of Prepass once a background slot opens.
++        assert_eq!(extra_rx.recv_timeout(wait).unwrap(), "f3");
++        assert_eq!(extra_rx.recv_timeout(wait).unwrap(), "p1");
++    }
+ }
+diff --git i/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs w/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae630213a17fcfd 100644
---- a/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
+--- i/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
++++ w/crates/reims-vgpu/src/graphics/decode/cmdbuf.rs
 @@ -2000,6 +2000,19 @@ impl<P: Platform> GraphicsDecoder<P> {
          }
      }
@@ -2813,10 +3456,10 @@ index 7ea083f62e0a7d67cd9dd20f03836960b964f6e3..88ac7d9602b0ae84dfe446dc1ae63021
          // A decode alone over device caches may post its completion at its decode.
          let ahead = (ahead_at_decode(&take))
              .filter(|_| uses.is_some() && self.sinks.ahead.is_some())
-diff --git a/crates/reims-vgpu/src/graphics/decode/draw_cost.rs b/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
+diff --git i/crates/reims-vgpu/src/graphics/decode/draw_cost.rs w/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
 index 9a668c16ba3d240809253ef82e3c8db107a5925d..22ff6f44edf179cda9c1533c6eb4b6fc566bb531 100644
---- a/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
+--- i/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
++++ w/crates/reims-vgpu/src/graphics/decode/draw_cost.rs
 @@ -404,7 +404,7 @@ mod counters {
  
  /// This thread's instructions and cycles: on Linux from two perf events of the thread's own,
@@ -2826,10 +3469,10 @@ index 9a668c16ba3d240809253ef82e3c8db107a5925d..22ff6f44edf179cda9c1533c6eb4b6fc
  mod counters {
      use std::cell::Cell;
  
-diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+diff --git i/crates/reims-vgpu/src/graphics/decode/mod.rs w/crates/reims-vgpu/src/graphics/decode/mod.rs
 index 31859d8435ceebf2c2f22436bf364b9441740ba6..58afba6ef450f52e6c9093a31989b6d3f9b4f42b 100644
---- a/crates/reims-vgpu/src/graphics/decode/mod.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+--- i/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ w/crates/reims-vgpu/src/graphics/decode/mod.rs
 @@ -245,7 +245,7 @@ pub(crate) mod worker;
  
  pub use video::SurfaceTarget;
@@ -2839,10 +3482,10 @@ index 31859d8435ceebf2c2f22436bf364b9441740ba6..58afba6ef450f52e6c9093a31989b6d3
  pub(crate) use video::same_rate_mode;
  pub use video::{
      Decoded, GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput,
-diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+diff --git i/crates/reims-vgpu/src/graphics/decode/surface_pages.rs w/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 index cca407e2104ad1a8be5dc933e15957f85e07f025..1d94ec0c43d8980a0314a0a9bf4bafbb0fb796e6 100644
---- a/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
+--- i/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
++++ w/crates/reims-vgpu/src/graphics/decode/surface_pages.rs
 @@ -402,7 +402,7 @@ use reims_vgpu_graphics::wire::{
      RgfxTextureDescriptor, RgfxTextureFromBuffer,
  };
@@ -2908,10 +3551,10 @@ index cca407e2104ad1a8be5dc933e15957f85e07f025..1d94ec0c43d8980a0314a0a9bf4bafbb
      fn a_view_s_host_view_holds_its_pages_as_mapped_while_it_lives() {
          let mut r = rig(64);
          let page = r.page;
-diff --git a/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs b/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
+diff --git i/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs w/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
 index 6a3fb337e37686362a534249465d21dd7b83a3af..1ffff4254d502ea1768d0423641beaa3c1b1403e 100644
---- a/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
+--- i/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
++++ w/crates/reims-vgpu/src/graphics/decode/surface_pages/costs.rs
 @@ -287,7 +287,7 @@ fn unmap(at: *mut u8, _length: u64) {
  /// udmabuf refuses a memfd not sealed against shrinking; on Windows a view of a pagefile-backed
  /// section, as QEMU's Windows build backs the guest's RAM; anonymous memory on macOS.
@@ -2930,10 +3573,10 @@ index 6a3fb337e37686362a534249465d21dd7b83a3af..1ffff4254d502ea1768d0423641beaa3
      {
          // SAFETY: the RAM stays mapped until the last of `Ram` and the leases on it goes
          // ([`Ram::lease`]), after every device, view and import made over it.
-diff --git a/crates/reims-vgpu/src/graphics/decode/video.rs b/crates/reims-vgpu/src/graphics/decode/video.rs
+diff --git i/crates/reims-vgpu/src/graphics/decode/video.rs w/crates/reims-vgpu/src/graphics/decode/video.rs
 index d173ba97bfec7afa7e2b31d2ab136e50a5c17b15..86257df54791dd22c110e707dd4f78aa05ce11d4 100644
---- a/crates/reims-vgpu/src/graphics/decode/video.rs
-+++ b/crates/reims-vgpu/src/graphics/decode/video.rs
+--- i/crates/reims-vgpu/src/graphics/decode/video.rs
++++ w/crates/reims-vgpu/src/graphics/decode/video.rs
 @@ -71,7 +71,7 @@ use reims_vgpu_video::codec::encode::Coded;
  use reims_vgpu_video::codec::encode::RateControl;
  use reims_vgpu_video::core::backend::BackendError as VideoError;
@@ -2961,10 +3604,10 @@ index d173ba97bfec7afa7e2b31d2ab136e50a5c17b15..86257df54791dd22c110e707dd4f78aa
      #[test]
      fn past_the_first_frame_only_a_bitrate_changes_within_its_mode() {
          let vbr = |average| RateControl::VariableBitRate {
-diff --git a/crates/reims-vgpu/src/graphics/gather.rs b/crates/reims-vgpu/src/graphics/gather.rs
+diff --git i/crates/reims-vgpu/src/graphics/gather.rs w/crates/reims-vgpu/src/graphics/gather.rs
 index a5f38b6bf658d2dbb3dcc662df81c909f36a4cdd..8f16665ac3249055463bc3a106e4c130ade0f42d 100644
---- a/crates/reims-vgpu/src/graphics/gather.rs
-+++ b/crates/reims-vgpu/src/graphics/gather.rs
+--- i/crates/reims-vgpu/src/graphics/gather.rs
++++ w/crates/reims-vgpu/src/graphics/gather.rs
 @@ -143,7 +143,7 @@ impl Planar {
      /// An XYUV picture's components in a buffer of `length` bytes, its one plane of rows `pitch`
      /// apart from the buffer's first byte: each pixel four bytes, Cr, Cb, Y and one that holds
@@ -2992,10 +3635,10 @@ index a5f38b6bf658d2dbb3dcc662df81c909f36a4cdd..8f16665ac3249055463bc3a106e4c130
      pub(crate) fn fail_next_pass(&mut self) {
          self.fail_passes += 1;
      }
-diff --git a/crates/reims-vgpu/src/graphics/tests.rs b/crates/reims-vgpu/src/graphics/tests.rs
+diff --git i/crates/reims-vgpu/src/graphics/tests.rs w/crates/reims-vgpu/src/graphics/tests.rs
 index 0e957b8474d4d15ce244dc55b2591fca38060d11..3073613d94e643f77f0b3eaaf1e1ffecbab79288 100644
---- a/crates/reims-vgpu/src/graphics/tests.rs
-+++ b/crates/reims-vgpu/src/graphics/tests.rs
+--- i/crates/reims-vgpu/src/graphics/tests.rs
++++ w/crates/reims-vgpu/src/graphics/tests.rs
 @@ -10727,7 +10727,7 @@ fn doorbell_asks_is_offered_only_where_the_host_routes_doorbells_on_linux() {
      let routes: GraphicsRouteDoorbellFn = Arc::new(|_, _, _| false);
      assert_eq!(
@@ -3005,10 +3648,10 @@ index 0e957b8474d4d15ce244dc55b2591fca38060d11..3073613d94e643f77f0b3eaaf1e1ffec
          "offered to a host that routes, on Linux alone"
      );
  }
-diff --git a/crates/reims-vgpu/src/graphics/vaapi.rs b/crates/reims-vgpu/src/graphics/vaapi.rs
+diff --git i/crates/reims-vgpu/src/graphics/vaapi.rs w/crates/reims-vgpu/src/graphics/vaapi.rs
 index e24aa2317bef34e6c11d484d5a044c7c4853bfc4..3bba8888a969c1a5e413f1c906e9aaf5913c6145 100644
---- a/crates/reims-vgpu/src/graphics/vaapi.rs
-+++ b/crates/reims-vgpu/src/graphics/vaapi.rs
+--- i/crates/reims-vgpu/src/graphics/vaapi.rs
++++ w/crates/reims-vgpu/src/graphics/vaapi.rs
 @@ -206,9 +206,9 @@ mod fill;
  #[cfg(unix)]
  mod gpu_copy;
@@ -3021,10 +3664,10 @@ index e24aa2317bef34e6c11d484d5a044c7c4853bfc4..3bba8888a969c1a5e413f1c906e9aaf5
  pub(super) use gpu_copy::{ScratchCopier, ScratchSource};
  #[cfg(windows)]
  mod rt_windows;
-diff --git a/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs b/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
+diff --git i/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs w/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
 index c63d644405367b2d75f644f3530f810a48c014a2..91f7da93d419e65212a5619e55860a0dcb30176e 100644
---- a/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
-+++ b/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
+--- i/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
++++ w/crates/reims-vgpu/src/graphics/vaapi/gpu_copy/tests.rs
 @@ -443,7 +443,7 @@ fn a_copy_on_the_fake_platform_writes_the_kernels_bytes() {
  /// (`ScratchCopier::scratch_for`), with no host contents; and what is written through its memory
  /// as the driver's video processing reaches it ([`CacheBytes`], its dma-buf) is what the kernel
@@ -3034,10 +3677,10 @@ index c63d644405367b2d75f644f3530f810a48c014a2..91f7da93d419e65212a5619e55860a0d
  #[test]
  fn a_scratch_on_the_fake_platform_is_an_exported_dma_buf_the_kernel_reads() {
      use std::os::unix::fs::FileExt as _;
-diff --git a/crates/reims-vgpu/src/graphics/video_choice.rs b/crates/reims-vgpu/src/graphics/video_choice.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_choice.rs w/crates/reims-vgpu/src/graphics/video_choice.rs
 index 6f7583115f00e97dc447ccdec0199d1cf0cf5b18..3a6b6b9737bff4a4eb67c3f55ae540a749be20db 100644
---- a/crates/reims-vgpu/src/graphics/video_choice.rs
-+++ b/crates/reims-vgpu/src/graphics/video_choice.rs
+--- i/crates/reims-vgpu/src/graphics/video_choice.rs
++++ w/crates/reims-vgpu/src/graphics/video_choice.rs
 @@ -24,7 +24,7 @@ use reims_vgpu_video::core::runtime::Runtime;
  use super::decode::GraphicsVideo;
  
@@ -3074,10 +3717,10 @@ index 6f7583115f00e97dc447ccdec0199d1cf0cf5b18..3a6b6b9737bff4a4eb67c3f55ae540a7
  pub(crate) fn rt_nvidia_gpu(device: &RtDevice) -> super::nvidia::NvidiaGpu {
      let facts = device.facts();
      let host_gpu = device.host_gpu();
-diff --git a/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs b/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs w/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
 index 8247d03367d9e9fc2757727f4c81fed31998fe3d..ea2557154f0d4bcc657523a7ab941895d1205a6a 100644
---- a/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
-+++ b/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
+--- i/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
++++ w/crates/reims-vgpu/src/graphics/video_choice/tested_gpu.rs
 @@ -20,7 +20,7 @@ pub(crate) enum Arm {
      /// NVDEC and NVENC, on an NVIDIA GPU.
      Nvidia,
@@ -3123,10 +3766,10 @@ index 8247d03367d9e9fc2757727f4c81fed31998fe3d..ea2557154f0d4bcc657523a7ab941895
  fn render_nodes() -> Vec<RenderNode> {
      let read = |path: std::path::PathBuf| std::fs::read_to_string(path).ok();
      let hex = |text: String| u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok();
-diff --git a/crates/reims-vgpu/src/graphics/video_harness.rs b/crates/reims-vgpu/src/graphics/video_harness.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_harness.rs w/crates/reims-vgpu/src/graphics/video_harness.rs
 index 580614e11990afef6b96678070e9c669332b8e32..814860b89e7fc6e94b0df2d2a6c69c87553e043d 100644
---- a/crates/reims-vgpu/src/graphics/video_harness.rs
-+++ b/crates/reims-vgpu/src/graphics/video_harness.rs
+--- i/crates/reims-vgpu/src/graphics/video_harness.rs
++++ w/crates/reims-vgpu/src/graphics/video_harness.rs
 @@ -30,7 +30,7 @@
  //!   is a step of the clock. Each point has a seeded test on the fake leg.
  
@@ -3171,10 +3814,10 @@ index 580614e11990afef6b96678070e9c669332b8e32..814860b89e7fc6e94b0df2d2a6c69c87
  impl GuestBytes for CardBytes {
      fn read(&self, pa: u64, len: usize) -> Vec<u8> {
          let mut bytes = vec![0; len];
-diff --git a/crates/reims-vgpu/src/graphics/video_harness/fake.rs b/crates/reims-vgpu/src/graphics/video_harness/fake.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_harness/fake.rs w/crates/reims-vgpu/src/graphics/video_harness/fake.rs
 index 574b7a65a539be3e83f2170a650061fc4560176b..d050ea98b21b3ec37db21f30d4bcf142bd55b7a8 100644
---- a/crates/reims-vgpu/src/graphics/video_harness/fake.rs
-+++ b/crates/reims-vgpu/src/graphics/video_harness/fake.rs
+--- i/crates/reims-vgpu/src/graphics/video_harness/fake.rs
++++ w/crates/reims-vgpu/src/graphics/video_harness/fake.rs
 @@ -46,7 +46,7 @@ use super::{
      failed_decodes_said_once_a_kind, host_of, run, seeds,
  };
@@ -3229,10 +3872,10 @@ index 574b7a65a539be3e83f2170a650061fc4560176b..d050ea98b21b3ec37db21f30d4bcf142
          copied: None,
      })
  }
-diff --git a/crates/reims-vgpu/src/graphics/video_host.rs b/crates/reims-vgpu/src/graphics/video_host.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_host.rs w/crates/reims-vgpu/src/graphics/video_host.rs
 index 509a02e0c1f971d38c5af64d02edf5ef90bfca03..ecb8789be5eed0aa80f55a9197ac65386b0ad4bc 100644
---- a/crates/reims-vgpu/src/graphics/video_host.rs
-+++ b/crates/reims-vgpu/src/graphics/video_host.rs
+--- i/crates/reims-vgpu/src/graphics/video_host.rs
++++ w/crates/reims-vgpu/src/graphics/video_host.rs
 @@ -2183,7 +2183,7 @@ pub(super) fn hold_while_kept(
  mod encode;
  
@@ -3242,10 +3885,10 @@ index 509a02e0c1f971d38c5af64d02edf5ef90bfca03..ecb8789be5eed0aa80f55a9197ac6538
  pub(crate) use encode::{
      EncodeFrame, EncodeSource, Encoded, FrameSource, HostEncodeSession, HostEncodedFrame,
      HostEncoder,
-diff --git a/crates/reims-vgpu/src/graphics/video_host/tests.rs b/crates/reims-vgpu/src/graphics/video_host/tests.rs
+diff --git i/crates/reims-vgpu/src/graphics/video_host/tests.rs w/crates/reims-vgpu/src/graphics/video_host/tests.rs
 index 5360037bad1471e3a3a0e074edc789fb413b61ae..e35d2a7ebd64255d5cf5cf535560b81a63e4b496 100644
---- a/crates/reims-vgpu/src/graphics/video_host/tests.rs
-+++ b/crates/reims-vgpu/src/graphics/video_host/tests.rs
+--- i/crates/reims-vgpu/src/graphics/video_host/tests.rs
++++ w/crates/reims-vgpu/src/graphics/video_host/tests.rs
 @@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
  use std::time::Duration;
  
@@ -3307,10 +3950,10 @@ index 5360037bad1471e3a3a0e074edc789fb413b61ae..e35d2a7ebd64255d5cf5cf535560b81a
  #[test]
  fn a_landing_whose_gpu_copy_lost_its_wait_is_signalled_once_the_copy_ends() {
      use crate::platform::counted;
-diff --git a/crates/reims-vgpu/src/graphics/vt_encode.rs b/crates/reims-vgpu/src/graphics/vt_encode.rs
+diff --git i/crates/reims-vgpu/src/graphics/vt_encode.rs w/crates/reims-vgpu/src/graphics/vt_encode.rs
 index 7846c4394f577f7f2622eb9391403e170b7df12a..ab433db6bce9722eb7a65110151c97d34f080dad 100644
---- a/crates/reims-vgpu/src/graphics/vt_encode.rs
-+++ b/crates/reims-vgpu/src/graphics/vt_encode.rs
+--- i/crates/reims-vgpu/src/graphics/vt_encode.rs
++++ w/crates/reims-vgpu/src/graphics/vt_encode.rs
 @@ -9,19 +9,19 @@ use reims_vgpu_video::codec::encode::{
      Codec as EncodeCodec, EncoderSettings, InputFormat, Profile,
  };
@@ -3362,10 +4005,10 @@ index 7846c4394f577f7f2622eb9391403e170b7df12a..ab433db6bce9722eb7a65110151c97d3
  pub(super) fn buffer_planes<P: Platform>(
      buffer: &P::Buffer,
      planes: &[PlaneLayout; 2],
-diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+diff --git i/crates/reims-vgpu/src/lib.rs w/crates/reims-vgpu/src/lib.rs
 index d17593527a56bab16cd988dfb6b4c81e8435a6d9..6d3a2681f750eaa62c4921b3f1f26f27e510e3eb 100644
---- a/crates/reims-vgpu/src/lib.rs
-+++ b/crates/reims-vgpu/src/lib.rs
+--- i/crates/reims-vgpu/src/lib.rs
++++ w/crates/reims-vgpu/src/lib.rs
 @@ -58,6 +58,11 @@ pub use reims_vgpu_vulkan::RtPlatform;
  
  /// The platform every handle is made on: `RtPlatform`, over metal2vulkan-runtime.
@@ -3378,10 +4021,10 @@ index d17593527a56bab16cd988dfb6b4c81e8435a6d9..6d3a2681f750eaa62c4921b3f1f26f27
  pub use reims_vgpu_window::{
      BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
      MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
-diff --git a/crates/reims-vgpu/src/platform.rs b/crates/reims-vgpu/src/platform.rs
+diff --git i/crates/reims-vgpu/src/platform.rs w/crates/reims-vgpu/src/platform.rs
 index 87654edd22a2a329eab68479f36826b380f4344e..24882afb7e0fe8d8ff4f2a014b3b0beeea550dd5 100644
---- a/crates/reims-vgpu/src/platform.rs
-+++ b/crates/reims-vgpu/src/platform.rs
+--- i/crates/reims-vgpu/src/platform.rs
++++ w/crates/reims-vgpu/src/platform.rs
 @@ -386,11 +386,11 @@ impl HostQueue for DisplayThread {
      }
  }
@@ -3405,10 +4048,10 @@ index 87654edd22a2a329eab68479f36826b380f4344e..24882afb7e0fe8d8ff4f2a014b3b0bee
      #[test]
      fn the_lease_lets_views_be_made_of_the_guests_ram() {
          use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-diff --git a/crates/reims-vgpu/src/platform/rt.rs b/crates/reims-vgpu/src/platform/rt.rs
+diff --git i/crates/reims-vgpu/src/platform/rt.rs w/crates/reims-vgpu/src/platform/rt.rs
 index caee1737c0386a9530ce9ee0985bb46e2ddf0cf2..b7980cc36fe0d2d2c60d6cf87a273d6d525aec7b 100644
---- a/crates/reims-vgpu/src/platform/rt.rs
-+++ b/crates/reims-vgpu/src/platform/rt.rs
+--- i/crates/reims-vgpu/src/platform/rt.rs
++++ w/crates/reims-vgpu/src/platform/rt.rs
 @@ -15,7 +15,7 @@ use super::*;
  /// process's own imported as dma-bufs, each known to `device` from its take until just before it
  /// goes back, as rt's blocks are; `Err` with why where its first import, of 64 KiB, which it gives
@@ -3436,10 +4079,10 @@ index caee1737c0386a9530ce9ee0985bb46e2ddf0cf2..b7980cc36fe0d2d2c60d6cf87a273d6d
      fn graphics_region(
          &self,
          len: usize,
-diff --git a/crates/reims-vgpu/src/pool.rs b/crates/reims-vgpu/src/pool.rs
+diff --git i/crates/reims-vgpu/src/pool.rs w/crates/reims-vgpu/src/pool.rs
 index 50f3f0af3c82e34b0dc5b1a473951809e5879d3c..5f7f4278c77b2755a5d981e88d8f4683ef20ce97 100644
---- a/crates/reims-vgpu/src/pool.rs
-+++ b/crates/reims-vgpu/src/pool.rs
+--- i/crates/reims-vgpu/src/pool.rs
++++ w/crates/reims-vgpu/src/pool.rs
 @@ -84,7 +84,7 @@
  
  mod addresses;
@@ -3458,10 +4101,10 @@ index 50f3f0af3c82e34b0dc5b1a473951809e5879d3c..5f7f4278c77b2755a5d981e88d8f4683
  pub(crate) use host_memory_blocks::HostMemoryBlocks;
  pub(crate) use private_blocks::{
      PrivateBlocks, PrivateGive, TakeAnswer as PrivateTakeAnswer, TakeError as PrivateTakeError,
-diff --git a/docs/api.md b/docs/api.md
+diff --git i/docs/api.md w/docs/api.md
 index 358bfd2a9095e0c7c03b0e1d16a7323f0fb8128e..bba601f9987afefec1b4174de1b1ae328c054f89 100644
---- a/docs/api.md
-+++ b/docs/api.md
+--- i/docs/api.md
++++ w/docs/api.md
 @@ -454,7 +454,7 @@ Objective-C.
  | the process's exit | `rvg_quiesce_for_exit` |
  | the process's degradation counts | `rvg_write_counts` |
@@ -3479,10 +4122,10 @@ index 358bfd2a9095e0c7c03b0e1d16a7323f0fb8128e..bba601f9987afefec1b4174de1b1ae32
  | `rvg_graphics_device_region` | never | nothing |
  | `rvg_graphics_device_mmio_read` | never | nothing |
  | `rvg_graphics_device_mmio_write_taking` | `raise_interrupt`, for a doorbell answered on the calling thread; `route_doorbell` and `route_doorbell_page`, dropping routes, for a STATUS write of 0, and `route_doorbell_page`, dropping a page's routes, for a `DOORBELL_PAGE_BIND` write that binds the page to another context | a STATUS write of 0: the command the control thread is taking, then the queue walks begun before it (30 s at most), the GPU work committed before it, while it completes (each command buffer within 30 s of the one before, 10 min at most), and the decoder's locks those waits take (30 s at most), past which the process ends; inside `raise_interrupt` none of that, so that work may write the guest's memory after it returns (section 1, "Waiting"); a `DOORBELL_PAGE_BIND` write: the queues' table, held elsewhere |
-diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+diff --git i/guest/bundle/src/RgfxCommandObjects.mm w/guest/bundle/src/RgfxCommandObjects.mm
 index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a7124406451a80f 100644
---- a/guest/bundle/src/RgfxCommandObjects.mm
-+++ b/guest/bundle/src/RgfxCommandObjects.mm
+--- i/guest/bundle/src/RgfxCommandObjects.mm
++++ w/guest/bundle/src/RgfxCommandObjects.mm
 @@ -62,6 +62,7 @@
  #import "RgfxMetalPrivate.h"
  #import "RgfxRenderPipelineState.h"
@@ -3491,7 +4134,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  #import "RgfxUnsupported.h"
  #import "RgfxUploads.h"
  
-@@ -1939,6 +1940,9 @@ @implementation RgfxCmdBuffer {
+@@ -1939,6 +1940,9 @@ enum RgfxStage : unsigned {
  	// names leaves the host before it runs, as Metal's buffer with retained references keeps what
  	// it encodes.
  	RgfxKept _kept;
@@ -3501,7 +4144,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// The IOSurface copies this buffer writes, written back to their surfaces' pages
  	// when it completes (RgfxIOSurface.h).
  	std::vector<std::shared_ptr<void>> _surfaceWrites;
-@@ -2145,6 +2149,7 @@ - (void)rgfxEndAtSecondEncoder:(const char *)maker
+@@ -2145,6 +2149,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3509,7 +4152,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2281,6 +2286,7 @@ - (void)rgfxEncodeVideoSession:(uint64_t)session
+@@ -2281,6 +2286,7 @@ enum RgfxStage : unsigned {
  	if (programmed && !rgfxTakesSamplePositions(self.device, positions))
  		return nil;
  	noteRenderPassWrites(_encoder, renderPassDescriptor);
@@ -3517,7 +4160,7 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	RgfxRenderPassVisibility visibility;
  	const bool visible = fillVisibility(_encoder, renderPassDescriptor, &visibility);
  	RgfxRenderPassRateMap rateMap;
-@@ -2344,6 +2350,14 @@ - (void)commit
+@@ -2344,6 +2350,14 @@ enum RgfxStage : unsigned {
  	// so whichever thread posts this buffer (rgfxPost, after _readyToPost's release) posts the
  	// held first (RgfxSerializer::postHeldCreates, publishVia).
  	std::atomic_thread_fence(std::memory_order_acquire);
@@ -3532,10 +4175,10 @@ index 8d27d877b61a70b4aad2a575c65702fc526dc4ef..e485c0c77937b7360d7e4e4c0a712440
  	// Its commit's time, where its stream carries the guest's times: on entry.
  	if (_encoder->stampsGuestTimes())
  		_encoder->noteCommitted(rgfxGuestClockNs());
-diff --git a/guest/bundle/src/RgfxFeatureProfile.hpp b/guest/bundle/src/RgfxFeatureProfile.hpp
+diff --git i/guest/bundle/src/RgfxFeatureProfile.hpp w/guest/bundle/src/RgfxFeatureProfile.hpp
 index 4b20e9f0f96aa9b6a932790f675fae31be94e330..360720083235cd9958f8456d9db70331e7f08ba5 100644
---- a/guest/bundle/src/RgfxFeatureProfile.hpp
-+++ b/guest/bundle/src/RgfxFeatureProfile.hpp
+--- i/guest/bundle/src/RgfxFeatureProfile.hpp
++++ w/guest/bundle/src/RgfxFeatureProfile.hpp
 @@ -20,6 +20,8 @@
  #ifndef RGFX_FEATURE_PROFILE_HPP
  #define RGFX_FEATURE_PROFILE_HPP
@@ -3599,10 +4242,10 @@ index 4b20e9f0f96aa9b6a932790f675fae31be94e330..360720083235cd9958f8456d9db70331
  }
  
  } // namespace rgfx_profile
-diff --git a/guest/bundle/src/RgfxMetalDevice+Resources.mm b/guest/bundle/src/RgfxMetalDevice+Resources.mm
+diff --git i/guest/bundle/src/RgfxMetalDevice+Resources.mm w/guest/bundle/src/RgfxMetalDevice+Resources.mm
 index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0a19b380a 100644
---- a/guest/bundle/src/RgfxMetalDevice+Resources.mm
-+++ b/guest/bundle/src/RgfxMetalDevice+Resources.mm
+--- i/guest/bundle/src/RgfxMetalDevice+Resources.mm
++++ w/guest/bundle/src/RgfxMetalDevice+Resources.mm
 @@ -16,6 +16,7 @@
  #import "RgfxProtectionAsks.h"
  #import "RgfxRasterizationRateMap.h"
@@ -3619,7 +4262,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  
  #include <cstdio>
  #include <mutex>
-@@ -120,6 +122,38 @@ void noteNil(const char *creator, const char *cause, const std::string &asked)
+@@ -120,6 +122,38 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  
  } // namespace
  
@@ -3658,7 +4301,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  @implementation RgfxMetalDevice (Resources)
  
  // --- buffers -----------------------------------------------------------------
-@@ -297,6 +331,11 @@ @implementation RgfxMetalDevice (Resources)
+@@ -297,6 +331,11 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  {
  	// A diagnostic of an ask for protection options; the make answers as without them.
  	rgfxNoteProtectionAsk(RgfxProtectionMake::surfaceTexture, descriptor);
@@ -3670,7 +4313,7 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  	// Where Metal ends the process, so does the bundle, sending nothing; else over this
  	// process's copy of the plane in the device region, synced with the surface's pages
  	// (RgfxIOSurface.h).
-@@ -394,6 +433,61 @@ @implementation RgfxMetalDevice (Resources)
+@@ -394,6 +433,61 @@ const char *noCopyCause(NSUInteger length, NSUInteger maxLength)
  	                                bytesPerRow:bytesPerRow];
  }
  
@@ -3732,11 +4375,11 @@ index 943fc9c8253171c039a06946db1c59fc59b59658..8d671cd98656334425c20d0263b87cc0
  // --- samplers ----------------------------------------------------------------
  
  // An equal descriptor's sampler where the device holds it, as Metal's (RgfxStateCache.h); none
-diff --git a/guest/bundle/src/RgfxMetalDevice.mm b/guest/bundle/src/RgfxMetalDevice.mm
+diff --git i/guest/bundle/src/RgfxMetalDevice.mm w/guest/bundle/src/RgfxMetalDevice.mm
 index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808da060e23e 100644
---- a/guest/bundle/src/RgfxMetalDevice.mm
-+++ b/guest/bundle/src/RgfxMetalDevice.mm
-@@ -2160,7 +2160,11 @@ - (BOOL)supportsPlacementSparse
+--- i/guest/bundle/src/RgfxMetalDevice.mm
++++ w/guest/bundle/src/RgfxMetalDevice.mm
+@@ -2160,7 +2160,11 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily
  {
  	// By raw value: the blob lists every family of the host's SDK and -1009, the device-info
@@ -3749,7 +4392,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFamily(static_cast<int64_t>(gpuFamily));
  }
  
-@@ -2175,6 +2179,9 @@ - (BOOL)rgfxAppleRules
+@@ -2175,6 +2179,9 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  
  - (BOOL)supportsFeatureSet:(MTLFeatureSet)featureSet
  {
@@ -3759,7 +4402,7 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  	return _caps.supportsFeatureSet(static_cast<uint64_t>(featureSet));
  }
  
-@@ -2736,13 +2743,14 @@ - (id)newResourceGroupFromResources:(const id<MTLResource> _Nonnull *)resources
+@@ -2736,13 +2743,14 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
  	return nil;
  }
  
@@ -3777,11 +4420,11 @@ index 968d6e463b04669349f1774467dbc0ede0df1608..fa4b61b0c7ebebfb74d5d92cbc58808d
  }
  
  // Shader profiling's sample buffers: none.
-diff --git a/guest/bundle/src/RgfxRotatedSurface.h b/guest/bundle/src/RgfxRotatedSurface.h
+diff --git i/guest/bundle/src/RgfxRotatedSurface.h w/guest/bundle/src/RgfxRotatedSurface.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1e8c12c4f
 --- /dev/null
-+++ b/guest/bundle/src/RgfxRotatedSurface.h
++++ w/guest/bundle/src/RgfxRotatedSurface.h
 @@ -0,0 +1,61 @@
 +/*
 + * RgfxRotatedSurface: textures over IOSurfaces that a descriptor's private `rotation` turns.
@@ -3844,11 +4487,11 @@ index 0000000000000000000000000000000000000000..1f52eaa570a87e9c57be9994d4332aa1
 +NS_ASSUME_NONNULL_END
 +
 +#endif // RGFX_ROTATED_SURFACE_H_
-diff --git a/guest/bundle/src/RgfxRotatedSurface.mm b/guest/bundle/src/RgfxRotatedSurface.mm
+diff --git i/guest/bundle/src/RgfxRotatedSurface.mm w/guest/bundle/src/RgfxRotatedSurface.mm
 new file mode 100644
 index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d307318ebd
 --- /dev/null
-+++ b/guest/bundle/src/RgfxRotatedSurface.mm
++++ w/guest/bundle/src/RgfxRotatedSurface.mm
 @@ -0,0 +1,214 @@
 +/*
 + * RgfxRotatedSurface: textures over IOSurfaces that a descriptor's private `rotation` turns
@@ -4064,10 +4707,10 @@ index 0000000000000000000000000000000000000000..a47c82f8e20a60e93d27a0dd83cd83d3
 +		[encoder endEncoding];
 +	}
 +}
-diff --git a/guest/bundle/src/RgfxTexture.h b/guest/bundle/src/RgfxTexture.h
+diff --git i/guest/bundle/src/RgfxTexture.h w/guest/bundle/src/RgfxTexture.h
 index d739fc647a7f127c6aa381c511c06778002f7d1a..44eb95b8c3f0468bdd912d8373b6ce523cc73473 100644
---- a/guest/bundle/src/RgfxTexture.h
-+++ b/guest/bundle/src/RgfxTexture.h
+--- i/guest/bundle/src/RgfxTexture.h
++++ w/guest/bundle/src/RgfxTexture.h
 @@ -240,6 +240,20 @@ bool rgfxAnswersGpuCoreCount(id<MTLDevice> _Nullable device);
  /// the storage (rgfxEndAtInvalidTextureDescriptor). It returns for any other texture.
  void rgfxEndAtLinearDepthStencil(MTLTextureDescriptor *descriptor, id<MTLDevice> _Nullable device);
@@ -4089,10 +4732,10 @@ index d739fc647a7f127c6aa381c511c06778002f7d1a..44eb95b8c3f0468bdd912d8373b6ce52
  /// Whether `format` is a block-compressed format the device has: BC1 to BC7, and on an Apple GPU
  /// (rgfxAppleGPU) PVRTC, EAC, ETC2 and ASTC too.
  bool rgfxBlockCompressedFormat(uint64_t format, id<MTLDevice> _Nullable device);
-diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+diff --git i/guest/bundle/src/RgfxTexture.mm w/guest/bundle/src/RgfxTexture.mm
 index d4c76ff27724ce3abac0deaab47fa6c66f95a766..702d2a170f4377ad39a44da3df568a8bba062cfe 100644
---- a/guest/bundle/src/RgfxTexture.mm
-+++ b/guest/bundle/src/RgfxTexture.mm
+--- i/guest/bundle/src/RgfxTexture.mm
++++ w/guest/bundle/src/RgfxTexture.mm
 @@ -262,6 +262,201 @@ void rgfxNoteCopyRefused(std::atomic<bool> &logged, NSString *what, RgfxTexture
  
  } // namespace
@@ -4295,10 +4938,10 @@ index d4c76ff27724ce3abac0deaab47fa6c66f95a766..702d2a170f4377ad39a44da3df568a8b
  // The device's queue for the CPU's copies into and out of its textures (RgfxTexture.h). Under a
  // lock of the bundle's own, never the device object's: an app may hold @synchronized(device)
  // while it waits for a CPU copy another thread makes (AN APP'S LOCKS, tests/queue_tests.mm). A
-diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+diff --git i/guest/bundle/tests/protocol_members.txt w/guest/bundle/tests/protocol_members.txt
 index d7198422e99cd769b25ab65323f0fc04622aec60..26015f6de14b14cc2f4b20a3acc24b1e06625e80 100644
---- a/guest/bundle/tests/protocol_members.txt
-+++ b/guest/bundle/tests/protocol_members.txt
+--- i/guest/bundle/tests/protocol_members.txt
++++ w/guest/bundle/tests/protocol_members.txt
 @@ -728,9 +728,9 @@ newSharedTextureWithHandle:withResourceIndex: unsupported shared textures at a r
  newStructTypeWithSerializedData: base %base-creator
  newTensorWithDescriptor:attachments:error: unsupported tensors

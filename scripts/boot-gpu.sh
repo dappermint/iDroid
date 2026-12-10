@@ -47,7 +47,7 @@ adb shell "sh $M/kill-fast.sh; [ -f $M/host.pid ] && kill \$(cat $M/host.pid) 2>
 # threadgroup memory and barriers for it, and on Adreno one such pass over the screen takes
 # 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame: one
 # frame in seven took over 16 ms, one in twenty with the render passes, the same picture.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1"
+GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

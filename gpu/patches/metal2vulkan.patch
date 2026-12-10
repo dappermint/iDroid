@@ -1,7 +1,7 @@
-diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+diff --git i/crates/metal2vulkan-runtime/README.md w/crates/metal2vulkan-runtime/README.md
 index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..a66c18626d2132c10c705b6954e0fbf789ab3382 100644
---- a/crates/metal2vulkan-runtime/README.md
-+++ b/crates/metal2vulkan-runtime/README.md
+--- i/crates/metal2vulkan-runtime/README.md
++++ w/crates/metal2vulkan-runtime/README.md
 @@ -5976,7 +5976,7 @@ cache is answered compile-required on both.
    `setScissorRects:count:`, 1 to 16 each, recorded with their count (`vkCmdSetViewportWithCount`,
    `vkCmdSetScissorWithCount`, so no pipeline is made for a count). A vertex function's
@@ -38,11 +38,39 @@ index 7b9b1ecea27c79324a0aedf2abc424d2f25a56a2..a66c18626d2132c10c705b6954e0fbf7
  ### Quad control
  
  A fragment function whose group operations read, combine or count other lanes has one form: its
-diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
-index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313e0752cd8 100644
---- a/crates/metal2vulkan-runtime/src/blit.rs
-+++ b/crates/metal2vulkan-runtime/src/blit.rs
-@@ -966,8 +966,9 @@ impl BlitCommandEncoder {
+diff --git i/crates/metal2vulkan-runtime/src/blit.rs w/crates/metal2vulkan-runtime/src/blit.rs
+index 7425666788532998c67a50129adf63e250d3d623..2d5e593d366f6cd90d4202e090a2817b921b0628 100644
+--- i/crates/metal2vulkan-runtime/src/blit.rs
++++ w/crates/metal2vulkan-runtime/src/blit.rs
+@@ -285,6 +285,7 @@ impl BlitCommandEncoder {
+         if destination.host_reads() {
+             building.wrote_host();
+         }
++        building.wrote_tracked_texture(destination);
+         if let Some(held) = building.coherence() {
+             held.wrote(destination.shared_range(held.atom));
+         }
+@@ -682,6 +683,7 @@ impl BlitCommandEncoder {
+         if destination.is_shared() {
+             building.wrote_host();
+         }
++        building.wrote_tracked_buffer(destination);
+         if let Some(held) = building.coherence() {
+             held.wrote(destination.shared_range(held.atom));
+         }
+@@ -876,6 +878,11 @@ impl BlitCommandEncoder {
+         if host {
+             building.wrote_host();
+         }
++        if into_image {
++            building.wrote_tracked_texture(texture);
++        } else {
++            building.wrote_tracked_buffer(buffer);
++        }
+         if let Some(held) = building.coherence() {
+             held.wrote(match into_image {
+                 true => texture.shared_range(held.atom),
+@@ -966,8 +973,9 @@ impl BlitCommandEncoder {
      }
  
      /// `fillBuffer:range:value:`: `value` in every byte of `range` of `buffer`, one
@@ -54,7 +82,15 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
      ///
      /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::FillRange`] for an
      /// empty range or one past the buffer's end; [`Gap::FillAlignment`] for a range that does not
-@@ -1019,12 +1020,14 @@ impl BlitCommandEncoder {
+@@ -1005,6 +1013,7 @@ impl BlitCommandEncoder {
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
++        building.wrote_tracked_buffer(buffer);
+         if let Some(held) = building.coherence() {
+             held.wrote(buffer.shared_range(held.atom));
+         }
+@@ -1019,12 +1028,14 @@ impl BlitCommandEncoder {
                  command,
                  &vk::DependencyInfo::default().memory_barriers(&earlier),
              );
@@ -71,10 +107,275 @@ index 7425666788532998c67a50129adf63e250d3d623..c287f94a1d5bbadfa23bb9c7487e2313
              );
              device.cmd_pipeline_barrier2(
                  command,
-diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f1fe4353c 100644
---- a/crates/metal2vulkan-runtime/src/device.rs
-+++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1168,6 +1179,7 @@ impl BlitCommandEncoder {
+         if texture.host_reads() {
+             building.wrote_host();
+         }
++        building.wrote_tracked_texture(texture);
+         if let Some(held) = building.coherence() {
+             held.wrote(texture.shared_range(held.atom));
+         }
+@@ -1407,6 +1419,9 @@ impl BlitCommandEncoder {
+             // Marked after `ordered_command`, as a copy into a Shared buffer is. The copy writes
+             // the block of its bytes, which the host reads (`crate::coherence`).
+             building.wrote_host();
++            if block.host_tracked {
++                building.wrote_tracked_block(block.memory.id);
++            }
+             if let Some(held) = building.coherence() {
+                 held.wrote(crate::coherence::Range::of_block(
+                     &block.memory,
+diff --git i/crates/metal2vulkan-runtime/src/blit/samples.rs w/crates/metal2vulkan-runtime/src/blit/samples.rs
+index e0a0346a6d4cc1991575a0bfa5be89266ee87583..44cc794569c2e973104e3e327c660b52247c568b 100644
+--- i/crates/metal2vulkan-runtime/src/blit/samples.rs
++++ w/crates/metal2vulkan-runtime/src/blit/samples.rs
+@@ -335,6 +335,11 @@ impl BlitCommandEncoder {
+         if host {
+             building.wrote_host();
+         }
++        if into_image {
++            building.wrote_tracked_texture(texture);
++        } else {
++            building.wrote_tracked_buffer(buffer);
++        }
+         if let Some(held) = building.coherence() {
+             held.wrote(match into_image {
+                 true => texture.shared_range(held.atom),
+diff --git i/crates/metal2vulkan-runtime/src/buffer.rs w/crates/metal2vulkan-runtime/src/buffer.rs
+index 760084ebf3718c0aae7957a5d8c1d671f2cc3707..3ffe557bb8e0caca1d283897542f722411e6028b 100644
+--- i/crates/metal2vulkan-runtime/src/buffer.rs
++++ w/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -693,6 +693,19 @@ pub(crate) trait BufferObject {
+         inner.copy.is_none() && inner.block.memory.class == MemoryClass::Shared
+     }
+ 
++    /// Whether the buffer's Shared block tracks and flushes host writes explicitly
++    /// ([`Device::take_tracked_block`]).
++    fn is_host_tracked(&self) -> bool {
++        let inner = self.object();
++        inner.copy.is_none() && inner.block.host_tracked
++    }
++
++    /// The block ID if the buffer lies in a host-tracked block (`Device::take_tracked_block`).
++    fn host_tracked_block_id(&self) -> Option<crate::BlockId> {
++        let inner = self.object();
++        inner.block.host_tracked.then_some(inner.block.memory.id)
++    }
++
+     /// Its textures over its device copy in images of their own, where it is a Managed buffer
+     /// with a device copy and has one (`crate::over::ManagedOvers`).
+     fn managed_overs(&self) -> Option<&ManagedOvers> {
+diff --git i/crates/metal2vulkan-runtime/src/cache.rs w/crates/metal2vulkan-runtime/src/cache.rs
+index a4b510afd6e73bde83b9c8b1375d338b150075ef..22d59d253a74399a11a6c8418bdfdfcbe2920991 100644
+--- i/crates/metal2vulkan-runtime/src/cache.rs
++++ w/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,17 +21,19 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives at least
+-//! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
++//! creation: at most once a quiet period, and only where the size the driver gives grew by at
++//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
++//! new writes nothing. The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+ //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+ //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+-//! So the data of a device's writes over its life comes to at most three times the data it
+-//! leaves, where the cache stays within its bound: the looks' to at most twice the last one's,
+-//! and the last write's to what it leaves. A crash between writes loses the pipelines made since
+-//! the last, at most those made since the cache's size last doubled. No guest call waits for a
+-//! write.
++//! So the data of a device's writes over its life comes to at most six times the data it leaves,
++//! where the cache stays within its bound: the looks' to at most five times the last one's (each
++//! write at most four fifths of the next), and the last write's to what it leaves. A crash between
++//! writes loses the pipelines made since the last, at most a fifth of the cache. A host that is
++//! killed rather than quiesced (an Android app's, ended by the system or by force-stop) keeps all
++//! but those. No guest call waits for a write.
+ //!
+ //! **Reads exclude creations.** Every creation holds a lock shared ([`Caches::creations`]) from
+ //! before it takes a cache until it ends, and the reaper's look holds it exclusive around its
+@@ -167,6 +169,11 @@ pub(crate) const PIPELINE_CACHE_BOUND: u64 = 256 << 20;
+ /// How long pipeline creation stays quiet, no creation running and none ending, before the
+ /// reaper looks at the cache: 20 ms, in nanoseconds of [`host_time`].
+ const QUIET_NANOS: u64 = 20_000_000;
++/// How much the pipeline cache's size grows, in quarters of its size at the last write, before a
++/// look writes it again: 1, a quarter. Doubling (4) kept writes fewest, but a host that is killed
++/// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
++/// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
++const WRITE_GROWTH_QUARTERS: u64 = 1;
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1832,7 +1839,10 @@ impl Caches {
+         let written = lock(&self.pipelines).written;
+         let path = self
+             .blob_to_write()
+-            .filter(|_| size > written && size >= written.saturating_mul(2))?;
++            .filter(|_| {
++                size > written
++                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
++            })?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+diff --git i/crates/metal2vulkan-runtime/src/coherence.rs w/crates/metal2vulkan-runtime/src/coherence.rs
+index 52b7fed67dc02f12cd45165c85e5e47edd1c6104..2664997d9e71519c3c4bd85f563cdadf7a1210cd 100644
+--- i/crates/metal2vulkan-runtime/src/coherence.rs
++++ w/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -202,21 +202,29 @@ impl Ranges {
+         use crate::buffer::BufferObject;
+         use crate::texture::TextureObject;
+         let mut written = writes.ranges.clone();
+-        let heaps = (blocks.iter())
+-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
+-        written.extend(heaps);
+         let mut reached: Vec<Range> = (kept.buffers.iter())
++            .filter(|buffer| !buffer.is_host_tracked())
+             .filter_map(|buffer| buffer.shared_range(atom))
+             .collect();
++        for block in blocks.iter() {
++            if let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
++                written.push(range);
++                if !block.host_tracked {
++                    reached.push(range);
++                }
++            }
++        }
+         for texture in kept.textures.iter() {
+             let range = texture.shared_range(atom);
+-            if texture.copied_shared() {
++            if texture.copied_shared() && texture.writes_over() {
+                 written.extend(range);
+             }
+-            reached.extend(range);
++            if !texture.is_host_tracked() {
++                reached.extend(range);
++            }
+         }
+-        reached.extend_from_slice(&written);
+-        if reached.is_empty() {
++        reached.extend_from_slice(&writes.ranges);
++        if reached.is_empty() && written.is_empty() {
+             return None;
+         }
+         merge(&mut reached);
+diff --git i/crates/metal2vulkan-runtime/src/command.rs w/crates/metal2vulkan-runtime/src/command.rs
+index 2264105428cc67bdf82334234e35f8d3346d1af3..8193024c37e8403ec58a720bf47f455c6c1b960b 100644
+--- i/crates/metal2vulkan-runtime/src/command.rs
++++ w/crates/metal2vulkan-runtime/src/command.rs
+@@ -294,6 +294,12 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
++    /// Whether any recorded dispatch or draw may read or write memory outside its bound slots
++    /// (`reads_unbound_resources` / `writes_unbound_resources` / indirect command execution).
++    unbound_reads: bool,
++    unbound_writes: bool,
++    /// Host-tracked blocks that commands recorded into this command buffer may write.
++    written_tracked: Vec<crate::BlockId>,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -555,6 +561,9 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
++                        unbound_reads: false,
++                        unbound_writes: false,
++                        written_tracked: Vec::new(),
+                     }),
+                     ended: None,
+                     times: Times::default(),
+@@ -985,6 +994,40 @@ impl CommandBuffer {
+         self.inner.tag.load(Relaxed)
+     }
+ 
++    /// Whether any command recorded into this command buffer so far may read a resource outside
++    /// its bound slots (device addresses, argument-buffer textures, indirect command execution).
++    pub fn has_unbound_reads(&self) -> bool {
++        let state = self.state();
++        state
++            .building
++            .as_ref()
++            .is_none_or(|building| building.unbound_reads)
++    }
++
++    /// Whether any command recorded into this command buffer so far may write a resource outside
++    /// its bound slots.
++    pub fn has_unbound_writes(&self) -> bool {
++        let state = self.state();
++        state
++            .building
++            .as_ref()
++            .is_none_or(|building| building.unbound_writes)
++    }
++
++    /// Whether any command recorded into this command buffer so far may write the host-tracked
++    /// block `id` (through bound slots, attachments, blits, heaps, or unbound writes).
++    pub fn writes_tracked_block(&self, id: crate::BlockId) -> bool {
++        let state = self.state();
++        state.building.as_ref().is_none_or(|b| {
++            b.unbound_writes
++                || b.written_tracked.contains(&id)
++                || b.gpu.blocks.iter().any(|block| block.memory.id == id)
++                || b.gpu.kept.textures.iter().any(|t| {
++                    t.writes_over() && t.host_tracked_block_id() == Some(id)
++                })
++        })
++    }
++
+     /// Its open encoder set the pipeline state tagged `tag`, a render one where `render`
+     /// (`crate::fault::Binds`).
+     pub(crate) fn bound(&self, tag: u64, render: bool) {
+@@ -1088,6 +1131,7 @@ impl CommandBuffer {
+             f(&building.device.core().device, command);
+             for buffer in buffers {
+                 building.keep(buffer);
++                building.wrote_tracked_buffer(buffer);
+                 if let Some(held) = building.coherence() {
+                     held.wrote(buffer.shared_range(held.atom));
+                 }
+@@ -1485,6 +1529,34 @@ impl Building {
+         self.gpu.coherence.as_deref_mut()
+     }
+ 
++    /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
++    /// argument read.
++    pub(crate) fn note_unbound(&mut self, reads: bool, writes: bool) {
++        self.unbound_reads |= reads;
++        self.unbound_writes |= writes;
++    }
++
++    /// Records that a command may write the host-tracked block `id`.
++    pub(crate) fn wrote_tracked_block(&mut self, id: crate::BlockId) {
++        if !self.written_tracked.contains(&id) {
++            self.written_tracked.push(id);
++        }
++    }
++
++    /// Records a write to `buffer`'s host-tracked block, if any.
++    pub(crate) fn wrote_tracked_buffer(&mut self, buffer: &impl crate::buffer::BufferObject) {
++        if let Some(id) = buffer.host_tracked_block_id() {
++            self.wrote_tracked_block(id);
++        }
++    }
++
++    /// Records a write to `texture`'s host-tracked block, if any.
++    pub(crate) fn wrote_tracked_texture(&mut self, texture: &impl crate::texture::TextureObject) {
++        if let Some(id) = texture.host_tracked_block_id() {
++            self.wrote_tracked_block(id);
++        }
++    }
++
+     /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its
+     /// argument read.
+     pub(crate) fn wrote(&mut self) {
+diff --git i/crates/metal2vulkan-runtime/src/device.rs w/crates/metal2vulkan-runtime/src/device.rs
+index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..05e46e87e3c18d26dea6770903eb85cb1ff3444b 100644
+--- i/crates/metal2vulkan-runtime/src/device.rs
++++ w/crates/metal2vulkan-runtime/src/device.rs
 @@ -266,6 +266,9 @@ pub(crate) struct Core {
      /// requirements allow.
      pub(crate) device_local: u32,
@@ -103,7 +404,27 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
              counters,
              ticks,
              calibrated,
-@@ -2031,6 +2038,14 @@ impl Core {
+@@ -1397,6 +1404,19 @@ impl Device {
+         Ok(Block::claim(core, info, block))
+     }
+ 
++    /// Like [`take_block`](Self::take_block), for a block whose host writes are all reported
++    /// explicitly through [`Block::host_writes_done`] before commits that read them.
++    pub fn take_tracked_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error> {
++        let core = &self.shared.core;
++        if core.closed() {
++            return Err(Error::Quiesced);
++        }
++        let memory = core.take_memory(class, len, Site::take(class))?;
++        let info = memory.info();
++        let block = memory::Block::new_tracked(memory, Arc::clone(core));
++        Ok(Block::claim(core, info, block))
++    }
++
+     /// No Metal counterpart: stops the runtime's threads and its GPU work, for a process that must
+     /// end while a handle of the device is still out. True once the GPU went idle and every thread
+     /// ended within `timeout`; false where the timeout passed first, or the call ran in a handler
+@@ -2031,6 +2051,14 @@ impl Core {
          self.unified_memory
      }
  
@@ -118,11 +439,11 @@ index cc3ef217f452a6231bc22eb9ac84eece2722c4b7..014e263d9f3c25a19caacaabd90e3f8f
      /// A block of `class` for `len` bytes ([`Pool::take`]).
      ///
      /// Err: what [`Pool::take`] returns; [`Limit::BlockLen`](crate::Limit::BlockLen) past the
-diff --git a/crates/metal2vulkan-runtime/src/driver_guard.rs b/crates/metal2vulkan-runtime/src/driver_guard.rs
+diff --git i/crates/metal2vulkan-runtime/src/driver_guard.rs w/crates/metal2vulkan-runtime/src/driver_guard.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c035163298f4abd55
 --- /dev/null
-+++ b/crates/metal2vulkan-runtime/src/driver_guard.rs
++++ w/crates/metal2vulkan-runtime/src/driver_guard.rs
 @@ -0,0 +1,173 @@
 +//! A driver's pipeline compile that faults, on Android: the vendor's shader compiler runs in this
 +//! process, and one shader it dereferences a null pointer over would end every consumer's device
@@ -297,10 +618,169 @@ index 0000000000000000000000000000000000000000..f8ade4557d1f1d95ffbc459c03516329
 +pub(crate) fn guarded<T>(call: impl FnOnce() -> T) -> Result<T, i32> {
 +    Ok(call())
 +}
-diff --git a/crates/metal2vulkan-runtime/src/fill.rs b/crates/metal2vulkan-runtime/src/fill.rs
+diff --git i/crates/metal2vulkan-runtime/src/encoder.rs w/crates/metal2vulkan-runtime/src/encoder.rs
+index 61436ec22b3bc94465caddd4170489a790cd131a..1441d7d00a8643d388462cc7f82e1b026bace0f4 100644
+--- i/crates/metal2vulkan-runtime/src/encoder.rs
++++ w/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -27,7 +27,7 @@ use crate::pipeline::{
+ use crate::record::Reach;
+ use crate::ring::{Placed, CHUNK};
+ use crate::sampler::SamplerState;
+-use crate::texture::{Region, StorageGap, Texture, TextureObject};
++use crate::texture::{Region, StorageGap, StorageTwinKind, Texture, TextureObject};
+ use ash::vk;
+ use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
+ use metal2vulkan::metal::TextureUsage;
+@@ -1037,8 +1037,14 @@ impl ComputeCommandEncoder {
+         };
+         // What it writes of Shared memory is settled before the host sees its progress, where
+         // the Shared type is not host-coherent (`crate::coherence`).
+-        if let Some(held) = self.building().coherence() {
+-            if access.writes() {
++        if access.writes() {
++            let building = self.building();
++            match resource {
++                Resource::Buffer(buffer) => building.wrote_tracked_buffer(buffer),
++                Resource::Texture(texture) => building.wrote_tracked_texture(texture),
++                Resource::IndirectCommandBuffer(_) => {}
++            }
++            if let Some(held) = building.coherence() {
+                 held.wrote(match resource {
+                     Resource::Buffer(buffer) => buffer.shared_range(held.atom),
+                     Resource::Texture(texture) => texture.shared_range(held.atom),
+@@ -1305,10 +1311,10 @@ impl ComputeCommandEncoder {
+                     }
+                 }
+             }
+-            // The texture slots the kernel writes and does not read that are bound to an 8-bit
+-            // sRGB texture's UNORM twin, which its sRGB variant encodes; with the first's gap,
+-            // where the state has no variant.
++            // The texture slots the kernel writes or reads through an alias storage view
++            // (`StorageTwinKind`), with the first's gap where the state has no variant.
+             let mut srgb = 0u128;
++            let mut bgra = 0u128;
+             let mut first = None;
+             let element = |slot, gap: StorageGap| {
+                 Error::Unsupported(Gap::StorageElement {
+@@ -1324,11 +1330,38 @@ impl ComputeCommandEncoder {
+                 // Its format's own answers, for the writes and reads declared without a format.
+                 let formatless = interface.formatless.contains(&slot);
+                 let unstored = match self.textures.get(slot as usize) {
+-                    Some(Some(texture)) if access.writes() && !read && texture.encodes() => {
++                    Some(Some(texture))
++                        if access.writes()
++                            && !read
++                            && matches!(
++                                texture.storage_twin(),
++                                Some(StorageTwinKind::Srgb | StorageTwinKind::SrgbBgra)
++                            ) =>
++                    {
+                         srgb |= 1 << slot;
++                        if texture.storage_twin() == Some(StorageTwinKind::SrgbBgra) {
++                            bgra |= 1 << slot;
++                        }
+                         first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+                         None
+                     }
++                    Some(Some(texture))
++                        if stored && texture.storage_twin() == Some(StorageTwinKind::SwizzleBgra) =>
++                    {
++                        if formatless && read {
++                            if let Some(gap) = texture.storage_unread_gap() {
++                                Some(gap)
++                            } else {
++                                bgra |= 1 << slot;
++                                first = first.or(texture.storage_gap(true, true).map(|gap| (slot, gap)));
++                                None
++                            }
++                        } else {
++                            bgra |= 1 << slot;
++                            first = first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
++                            None
++                        }
++                    }
+                     Some(Some(texture)) if stored => {
+                         texture.storage_gap(formatless && access.writes(), formatless && read)
+                     }
+@@ -1361,7 +1394,7 @@ impl ComputeCommandEncoder {
+             self.facts.variant = match (first, words, chroma.any()) {
+                 (None, 0, false) => None,
+                 (first, words, _) => {
+-                    match state.variant(first.map_or(0, |_| srgb), words, chroma) {
++                    match state.variant(first.map_or((0, 0), |_| (srgb, bgra)), words, chroma) {
+                         Some(variant) => {
+                             let variant = variant?;
+                             check_alignments(
+@@ -1533,6 +1566,22 @@ impl ComputeCommandEncoder {
+             self.facts.module = Some(module);
+             // The Shared memory its bound slots write, once for the facts: the bindings are the
+             // same until they change, which finds the facts again (`crate::coherence`).
++            if let Some(building) = self.building.as_mut() {
++                for &(slot, access) in &interface.buffers {
++                    if access.writes() {
++                        if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
++                            building.wrote_tracked_buffer(&**buffer);
++                        }
++                    }
++                }
++                for &(slot, access) in &interface.textures {
++                    if access.writes() {
++                        if let Some(Some(texture)) = self.textures.get(slot as usize) {
++                            building.wrote_tracked_texture(&**texture);
++                        }
++                    }
++                }
++            }
+             if self.facts.host {
+                 if let Some(held) = (self.building.as_mut()).and_then(Building::coherence) {
+                     for range in shared_writes(&self.slots, &self.textures, interface, held.atom) {
+@@ -1567,6 +1616,7 @@ impl ComputeCommandEncoder {
+             // memory outside its resources, or such an image is ahead of its buffer, and among
+             // the buffers it reaches only in the last two.
+             let unbound = interface.reads_unbound || interface.writes_unbound;
++            building.note_unbound(unbound, interface.writes_unbound);
+             let ahead = building.overs_ahead();
+             if building.copies_over() && (unbound || self.copied > 0 || ahead) {
+                 let reached = accesses.overs(interface, unbound || ahead, false);
+diff --git i/crates/metal2vulkan-runtime/src/export.rs w/crates/metal2vulkan-runtime/src/export.rs
+index 7fc467777818a6d3c9f35e1df6a56481dcd73e81..4edcd277d5a20e67c28a56bb8c317d710a679783 100644
+--- i/crates/metal2vulkan-runtime/src/export.rs
++++ w/crates/metal2vulkan-runtime/src/export.rs
+@@ -301,6 +301,30 @@ impl Block {
+         Ok(())
+     }
+ 
++    /// No Metal counterpart: marks `[start, end)` of a host-tracked block
++    /// ([`Device::take_tracked_block`]) as modified by the host ahead of future commits.
++    /// Textures over that range owe a fresh copy-in (`crate::over::ExportedOvers`), and on a
++    /// non-coherent Shared memory device `[start, end)` is flushed immediately so commits need
++    /// not flush unchanged portions of the block.
++    pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
++        let (core, block) = self.held()?;
++        let end = end.min(block.memory.len);
++        if start >= end {
++            return Ok(());
++        }
++        if let Some(coherence) = &core.coherence {
++            if let Some(range) =
++                crate::coherence::Range::of_block(&block.memory, start, end - start, coherence.atom)
++            {
++                coherence.flush(&core, crate::coherence::Point::Reach, &[range]);
++            }
++        }
++        if block.host_tracked {
++            core.work.exported_changed(block.memory.id, (start, end));
++        }
++        Ok(())
++    }
++
+     /// No Metal counterpart: waits until this exported block ([`Device::new_exported_block`]) is
+     /// the other API's to access, on the calling thread, the consumer's own. Metal has no such
+     /// wait, as it has no exports. The twin of
+diff --git i/crates/metal2vulkan-runtime/src/fill.rs w/crates/metal2vulkan-runtime/src/fill.rs
 index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb914911353 100644
---- a/crates/metal2vulkan-runtime/src/fill.rs
-+++ b/crates/metal2vulkan-runtime/src/fill.rs
+--- i/crates/metal2vulkan-runtime/src/fill.rs
++++ w/crates/metal2vulkan-runtime/src/fill.rs
 @@ -13,6 +13,50 @@ use ash::vk;
  /// so that [`zero_regions`] copies a texture of Metal's widest in bands of whole rows.
  pub(crate) const ZEROS: u64 = 64 << 10;
@@ -379,10 +859,10 @@ index 066945f6a9e8d94b8bf63a2e3608f190c9acba74..b2b179eaa2bcff018fbca5111c4e7eb9
          }
          if let Some(zeros) = zeros.filter(|_| !copies.is_empty()) {
              device.cmd_copy_buffer(command, zeros, buffer, &copies);
-diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+diff --git i/crates/metal2vulkan-runtime/src/floor.rs w/crates/metal2vulkan-runtime/src/floor.rs
 index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..d2e6d0ae3cbb1062d55ac97892c60e1ea7a261ff 100644
---- a/crates/metal2vulkan-runtime/src/floor.rs
-+++ b/crates/metal2vulkan-runtime/src/floor.rs
+--- i/crates/metal2vulkan-runtime/src/floor.rs
++++ w/crates/metal2vulkan-runtime/src/floor.rs
 @@ -681,11 +681,9 @@ pub(crate) const REQUIRED: &[Feature] = &[
      // output (written 0 for an index at or past the pass's length), in every pass. Every venue's
      // driver reports it.
@@ -428,10 +908,48 @@ index ce0d17137ac7e72d8f23b924c25fda476ecf8b31..d2e6d0ae3cbb1062d55ac97892c60e1e
          .chain(QUAD_CONTROL)
          .chain(PIXEL_INTERLOCK)
      {
-diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+diff --git i/crates/metal2vulkan-runtime/src/kernel_map.rs w/crates/metal2vulkan-runtime/src/kernel_map.rs
+index 7a073d61c95272f6c3787bd44a44a9aa1e9be12c..37d6521e17063a9c0bc694834c8eabedd7c2c84d 100644
+--- i/crates/metal2vulkan-runtime/src/kernel_map.rs
++++ w/crates/metal2vulkan-runtime/src/kernel_map.rs
+@@ -41,12 +41,32 @@ pub(crate) const KERNEL_ENTRIES: usize = 1024;
+ pub(crate) struct KernelKey {
+     pub(crate) pipeline: PipelineKey,
+     pub(crate) required: Option<[u32; 3]>,
+-    pub(crate) srgb: [u128; 2],
++    pub(crate) storage: StorageVariants,
+     pub(crate) words: u64,
+     pub(crate) arrays: u8,
+     pub(crate) chroma: Chroma,
+ }
+ 
++/// Texture slots lowered for an alias storage view (`TextureObject::storage_twin`): `srgb` (8-bit
++/// sRGB UNORM twin) and `bgra` (BGRA<->RGBA swizzled storage view, `SwizzleBgra` or
++/// `SrgbEncodeBgra`), bit `i` slot `i`. The first entry is a kernel's or vertex function's; the
++/// second is a fragment function's.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub(crate) struct StorageVariants {
++    pub(crate) srgb: [u128; 2],
++    pub(crate) bgra: [u128; 2],
++}
++
++impl StorageVariants {
++    pub(crate) fn is_empty(self) -> bool {
++        self.srgb == [0; 2] && self.bgra == [0; 2]
++    }
++
++    pub(crate) fn has(self, table: usize, slot: u32) -> bool {
++        ((self.srgb[table] | self.bgra[table]) >> slot) & 1 == 1
++    }
++}
++
+ /// Where a content's functions read a texture that only a function lowered for it reads as
+ /// Metal's texels. Of `GBGR422` or `BGRG422`, which such a function decodes: `slots`' texture
+ /// slots bound to one, bit `i` slot `i`, the first a kernel's or a vertex function's and the
+diff --git i/crates/metal2vulkan-runtime/src/lib.rs w/crates/metal2vulkan-runtime/src/lib.rs
 index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326f228bd33 100644
---- a/crates/metal2vulkan-runtime/src/lib.rs
-+++ b/crates/metal2vulkan-runtime/src/lib.rs
+--- i/crates/metal2vulkan-runtime/src/lib.rs
++++ w/crates/metal2vulkan-runtime/src/lib.rs
 @@ -27,6 +27,7 @@ mod d3d11;
  mod depth_stencil;
  mod device;
@@ -440,11 +958,206 @@ index e9d61d2ac604e26ceab20e83f8e39c050ff4c751..cc2e03c2d1bd84b81f4189fa952cc326
  mod encoder;
  mod error;
  mod event;
-diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc474976339 100644
---- a/crates/metal2vulkan-runtime/src/pipeline.rs
-+++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1781,10 +1781,23 @@ pub(crate) fn made_through_cache(
+diff --git i/crates/metal2vulkan-runtime/src/memory.rs w/crates/metal2vulkan-runtime/src/memory.rs
+index 93bd4017b083579b50914f0f90b37627eb731303..c9696f8661d404bd96f5344a1bc07d8f7126bd95 100644
+--- i/crates/metal2vulkan-runtime/src/memory.rs
++++ w/crates/metal2vulkan-runtime/src/memory.rs
+@@ -561,10 +561,14 @@ pub(crate) struct Block {
+     /// after this one, so the block-maker thread destroys the sparse buffer before it frees any
+     /// of their memory, the last of them holding the release.
+     _chunks: Vec<Block>,
+-    /// Of an exported block: set once a public call hands out a device address of its memory
+-    /// ([`address_out`](Self::address_out)), which the textures over it read at each submission
+-    /// (`crate::over::ExportedOvers`).
++    /// Of an exported block or a host-tracked block (`host_tracked`): set once a public call hands
++    /// out a device address of its memory ([`address_out`](Self::address_out)), which the textures
++    /// over it read at each submission (`crate::over::ExportedOvers`).
+     pub(crate) addressed: Option<Arc<AtomicBool>>,
++    /// Whether the consumer explicitly reports all host writes into this block through
++    /// [`crate::Block::host_writes_done`], so textures over it in images of their own skip
++    /// redundant copies in (`crate::over::ExportedOvers`) and non-coherent Reach flushes skip it.
++    pub(crate) host_tracked: bool,
+     /// Of an exported surface's buffer in place ([`crate::Surface::buffer`]): the surface's
+     /// memory, which its planes alias and which a part hands over whole
+     /// (`crate::handed::Aliases`). `None` for every other block.
+@@ -576,6 +580,21 @@ impl Block {
+         note(&core, &memory);
+         Block {
+             addressed: memory.exported().then(Arc::default),
++            host_tracked: false,
++            memory,
++            core,
++            release: Mutex::new(None),
++            _under: None,
++            _chunks: Vec::new(),
++            aliases: None,
++        }
++    }
++
++    pub(crate) fn new_tracked(memory: Memory, core: Arc<Core>) -> Block {
++        note(&core, &memory);
++        Block {
++            addressed: Some(Arc::default()),
++            host_tracked: true,
+             memory,
+             core,
+             release: Mutex::new(None),
+@@ -586,12 +605,12 @@ impl Block {
+     }
+ 
+     /// A public call handed out a device address of the block's memory, where a shader may write
+-    /// through it outside every bound slot: an exported block is marked, and counted at the first
+-    /// (`Metrics::exported_blocks_addressed`).
++    /// through it outside every bound slot: an exported or tracked block is marked, and exported
++    /// ones are counted at the first (`Metrics::exported_blocks_addressed`).
+     pub(crate) fn address_out(&self) {
+         let marked =
+             (self.addressed.as_ref()).is_some_and(|flag| !flag.swap(true, Ordering::Relaxed));
+-        if marked {
++        if marked && self.memory.exported() {
+             self.core.counters.count(Metric::ExportedBlocksAddressed);
+         }
+     }
+@@ -606,6 +625,7 @@ impl Block {
+             _under: None,
+             _chunks: Vec::new(),
+             addressed: None,
++            host_tracked: false,
+             aliases: None,
+         }
+     }
+@@ -620,6 +640,7 @@ impl Block {
+             _under: Some(under),
+             _chunks: Vec::new(),
+             addressed: None,
++            host_tracked: false,
+             aliases: None,
+         }
+     }
+@@ -2612,6 +2633,7 @@ pub(crate) fn sparse_block(
+         _under: None,
+         _chunks: chunks,
+         addressed: None,
++        host_tracked: false,
+         aliases: None,
+     }
+ }
+diff --git i/crates/metal2vulkan-runtime/src/pipeline.rs w/crates/metal2vulkan-runtime/src/pipeline.rs
+index 501fde870372321329312c40629048a296b9b5f9..a8c37cfa10942c3eef682064ca4fc4cb62fbb49c 100644
+--- i/crates/metal2vulkan-runtime/src/pipeline.rs
++++ w/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -67,7 +67,7 @@ use crate::encoder::{
+ };
+ use crate::error::{Error, Gap, IndirectCommandsKind, KernelInputKind, Refusal};
+ use crate::hazard::Access;
+-use crate::kernel_map::{Chroma, KernelKey};
++use crate::kernel_map::{Chroma, KernelKey, StorageVariants};
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
+@@ -1233,7 +1233,7 @@ impl crate::Device {
+         let key = KernelKey {
+             pipeline: core.translator.compute_pipeline_key(descriptor),
+             required: descriptor.required_threads_per_threadgroup,
+-            srgb: [0; 2],
++            storage: StorageVariants::default(),
+             words: 0,
+             arrays: 0,
+             chroma: Chroma::default(),
+@@ -1241,7 +1241,8 @@ impl crate::Device {
+         let compiled = match core.kernels.find(&key) {
+             Some(compiled) => compiled,
+             None => {
+-                let compiled = Arc::new(Compiled::of(core, descriptor, (0, 0, Chroma::default()))?);
++                let compiled =
++                    Arc::new(Compiled::of(core, descriptor, ((0, 0), 0, Chroma::default()))?);
+                 core.kernels.keep(key.clone(), compiled, &core.counters)
+             }
+         };
+@@ -1273,10 +1274,55 @@ pub(crate) fn chroma_slots(stage: Stage, mask: u128) -> BTreeSet<SlotRef> {
+         .collect()
+ }
+ 
++pub(crate) fn apply_storage_variants(
++    inputs: &mut LoweringInputs,
++    stage: Stage,
++    srgb: u128,
++    bgra: u128,
++) {
++    use metal2vulkan::pipeline::{SampledType, StorageImageChoice, StorageImageClass};
++    let any = srgb | bgra;
++    if any == 0 {
++        return;
++    }
++    for index in 0..TEXTURE_SLOTS {
++        if any >> index & 1 == 0 {
++            continue;
++        }
++        let slot = SlotRef {
++            stage,
++            class: SlotClass::Texture,
++            index,
++        };
++        match (srgb >> index & 1 == 1, bgra >> index & 1 == 1) {
++            (true, false) => {
++                inputs.srgb_storage.insert(slot);
++            }
++            (false, true) => {
++                let mut choice = StorageImageChoice::new(
++                    metal2vulkan::vk::Format::UNDEFINED,
++                    StorageImageClass::SwizzleBgra,
++                );
++                choice.numeric = Some(SampledType::Float);
++                inputs.storage_images.insert(slot, choice);
++            }
++            (true, true) => {
++                let mut choice = StorageImageChoice::new(
++                    metal2vulkan::vk::Format::UNDEFINED,
++                    StorageImageClass::SrgbEncodeBgra,
++                );
++                choice.numeric = Some(SampledType::Float);
++                inputs.storage_images.insert(slot, choice);
++            }
++            (false, false) => {}
++        }
++    }
++}
++
+ impl Compiled {
+     /// The translation of `descriptor`, every variant lowered, with the `VkPipeline`s whose key
+-    /// the descriptor holds; a function kernel's under its texture slots of `srgb` (bit `i` slot
+-    /// `i`) holding an 8-bit sRGB texture's UNORM twin (`LoweringInputs::srgb_storage`), its
++    /// the descriptor holds; a function kernel's under its texture slots of `(srgb, bgra)` (bit
++    /// `i` slot `i`) holding an alias storage twin (`apply_storage_variants`), its
+     /// buffer slots of `words` bound at a multiple of 4 below their argument's alignment
+     /// (`LoweringInputs::word_bound_buffers`), and the 4:2:2 textures `chroma` reaches
+     /// (`LoweringInputs::chroma_pairs` of its first slots, `LoweringInputs::chroma_handles`) and
+@@ -1285,7 +1331,7 @@ impl Compiled {
+     fn of(
+         core: &Arc<Core>,
+         descriptor: &ComputePipelineDescriptor,
+-        (srgb, words, chroma): (u128, u32, Chroma),
++        ((srgb, bgra), words, chroma): ((u128, u128), u32, Chroma),
+     ) -> Result<Compiled, Error> {
+         let core = Arc::clone(core);
+         let budget = Budget::standard();
+@@ -1302,14 +1348,7 @@ impl Compiled {
+             StageSource::Function(function) => {
+                 let entries = &core.entries;
+                 let mut inputs = descriptor.lowering_inputs();
+-                inputs.srgb_storage = (0..TEXTURE_SLOTS)
+-                    .filter(|&index| srgb >> index & 1 == 1)
+-                    .map(|index| SlotRef {
+-                        stage: Stage::Kernel,
+-                        class: SlotClass::Texture,
+-                        index,
+-                    })
+-                    .collect();
++                apply_storage_variants(&mut inputs, Stage::Kernel, srgb, bgra);
+                 inputs.word_bound_buffers = (0..BUFFER_SLOTS)
+                     .filter(|&index| words >> index & 1 == 1)
+                     .map(|index| SlotRef {
+@@ -1781,10 +1820,23 @@ pub(crate) fn made_through_cache(
  ) -> Result<vk::Pipeline, Error> {
      let creation = cache::creation(core);
      let began = host_time();
@@ -469,11 +1182,183 @@ index 501fde870372321329312c40629048a296b9b5f9..4fb4d3c6ccb331f61b6eeb84f18b4cc4
      let pipeline = made.map_err(|(_, result)| Error::Vulkan { call, result })?[0];
      core.counters.count(Metric::PipelinesCreated);
      core.counters.rise(Gauge::Pipelines);
-diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b537d774f 100644
---- a/crates/metal2vulkan-runtime/src/render.rs
-+++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -2909,12 +2909,37 @@ impl RenderCompiled {
+@@ -2700,14 +2752,17 @@ impl PipelineInner {
+     /// not.
+     pub(crate) fn variant(
+         &self,
+-        srgb: u128,
++        (srgb, bgra): (u128, u128),
+         words: u32,
+         chroma: Chroma,
+     ) -> Option<Result<Arc<Compiled>, Error>> {
+         let core = self.core();
+         let (descriptor, key) = self.source.as_ref()?;
+         let key = KernelKey {
+-            srgb: [srgb, 0],
++            storage: StorageVariants {
++                srgb: [srgb, 0],
++                bgra: [bgra, 0],
++            },
+             words: u64::from(words),
+             chroma,
+             ..key.clone()
+@@ -2723,7 +2778,7 @@ impl PipelineInner {
+             core.counters.count(Metric::TwoPlaneContents);
+         }
+         let made =
+-            Compiled::of(core, descriptor, (srgb, words, chroma)).and_then(
++            Compiled::of(core, descriptor, ((srgb, bgra), words, chroma)).and_then(
+                 |compiled| match covers(&self.compiled.whole.interface, &compiled.whole.interface) {
+                     true => Ok(core.kernels.keep(key, Arc::new(compiled), &core.counters)),
+                     false => Err(gap(KernelInputKind::ConstexprSampler)),
+diff --git i/crates/metal2vulkan-runtime/src/render.rs w/crates/metal2vulkan-runtime/src/render.rs
+index 63b1cdd6a74d4c71449f439f00995abbffec951f..04ce1e04801801d829cae4cd9e79998121df39a9 100644
+--- i/crates/metal2vulkan-runtime/src/render.rs
++++ w/crates/metal2vulkan-runtime/src/render.rs
+@@ -90,12 +90,12 @@ use crate::cache::{self, Lowerings};
+ use crate::counters::{Counters, FirstUse, Gauge, Metric};
+ use crate::depth_stencil::EVERY_FRAGMENT;
+ use crate::device::{lock, Core};
+-use crate::encoder::{BUFFER_SLOTS, TEXTURE_SLOTS};
++use crate::encoder::BUFFER_SLOTS;
+ use crate::error::{
+     DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+ };
+ use crate::hazard::Access;
+-use crate::kernel_map::{Chroma, KernelKey};
++use crate::kernel_map::{Chroma, KernelKey, StorageVariants};
+ use crate::pass::Pass;
+ use crate::pipeline::{
+     access, loaded, lower, made_through_cache, number_samplers, of_the_device,
+@@ -525,7 +525,7 @@ pub(crate) struct RenderCompiled {
+     /// encodes sRGB writes at, as
+     /// [`Device::render_pipeline_state`](crate::Device::render_pipeline_state) takes them, which
+     /// its depth range twin is made for too.
+-    content: (u8, u64, [u128; 2], Chroma),
++    content: (u8, u64, StorageVariants, Chroma),
+     /// The content's depth range twin ([`RenderPipelineState::folded`]), made at the first draw
+     /// that needs it and held as long as the content: no map of its own keeps it. Or the
+     /// translator's refusal of it, which every later such draw answers without lowering again.
+@@ -1074,7 +1074,7 @@ impl crate::Device {
+         let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+         (self.render_pipeline_state(
+             descriptor,
+-            (0, 0, [0; 2], Chroma::default(), false),
++            (0, 0, StorageVariants::default(), Chroma::default(), false),
+             sampler_ids,
+         ))
+         .map_err(|error| error.of_stages(stages))
+@@ -1191,7 +1191,7 @@ impl crate::Device {
+     fn render_pipeline_state(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
+-        (arrays, words, srgb, chroma, encode): (u8, u64, [u128; 2], Chroma, bool),
++        (arrays, words, storage, chroma, encode): (u8, u64, StorageVariants, Chroma, bool),
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<RenderPipelineState, Error> {
+         refuse(descriptor)?;
+@@ -1199,7 +1199,7 @@ impl crate::Device {
+         let key = KernelKey {
+             pipeline: core.translator.queried_render_descriptor_key(descriptor),
+             required: None,
+-            srgb,
++            storage,
+             words,
+             arrays,
+             chroma,
+@@ -1219,12 +1219,13 @@ impl crate::Device {
+                     let content = key.pipeline.digest();
+                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                     // its own.
+-                    let own = (arrays, words, srgb, chroma.any()) == (0, 0, [0; 2], false);
++                    let own =
++                        (arrays, words, storage.is_empty(), chroma.any()) == (0, 0, true, false);
+                     let record = match own {
+                         true => recorded(core, descriptor, content),
+                         false => None,
+                     };
+-                    let made_for = (arrays, words, srgb, chroma);
++                    let made_for = (arrays, words, storage, chroma);
+                     // The lowerings a record names, or those made now, which a content of its own
+                     // keeps in its record, its no inputs form's fragment lowering with them where
+                     // it needs one ([`Bare`]).
+@@ -1948,7 +1949,7 @@ fn lower_stages(
+ fn lowered_content(
+     core: &Core,
+     descriptor: &RenderPipelineDescriptor,
+-    (arrays, words, srgb, chroma): (u8, u64, [u128; 2], Chroma),
++    (arrays, words, storage, chroma): (u8, u64, StorageVariants, Chroma),
+     (fold, inputs): (bool, bool),
+     budget: &Budget,
+ ) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+@@ -1970,19 +1971,14 @@ fn lowered_content(
+             })
+             .collect()
+     };
+-    let encoded = |stage, slots: u128| {
+-        (0..TEXTURE_SLOTS)
+-            .filter(|&index| slots >> index & 1 == 1)
+-            .map(|index| SlotRef {
+-                stage,
+-                class: SlotClass::Texture,
+-                index,
+-            })
+-            .collect()
+-    };
+     if let Some(inputs) = keys.vertex_inputs.as_mut() {
+         inputs.word_bound_buffers = word_bound(Stage::Vertex, 0);
+-        inputs.srgb_storage = encoded(Stage::Vertex, srgb[0]);
++        crate::pipeline::apply_storage_variants(
++            inputs,
++            Stage::Vertex,
++            storage.srgb[0],
++            storage.bgra[0],
++        );
+         inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Vertex, chroma.slots[0]);
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Vertex, chroma.planes[0]);
+@@ -1991,7 +1987,12 @@ fn lowered_content(
+     if let Some(inputs) = keys.fragment_inputs.as_mut() {
+         inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
+         inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
+-        inputs.srgb_storage = encoded(Stage::Fragment, srgb[1]);
++        crate::pipeline::apply_storage_variants(
++            inputs,
++            Stage::Fragment,
++            storage.srgb[1],
++            storage.bgra[1],
++        );
+         inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Fragment, chroma.slots[1]);
+         inputs.chroma_handles = chroma.handles;
+         inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
+@@ -2067,7 +2068,7 @@ struct Content {
+     /// colours its fragment function fetches through elements holding 2D array views
+     /// ([`Draws::arrays`]), the buffer slots it holds to 4 and the texture slots it encodes sRGB
+     /// writes at; none for a mesh descriptor's.
+-    made_for: (u8, u64, [u128; 2], Chroma),
++    made_for: (u8, u64, StorageVariants, Chroma),
+     /// Whether its fragment function may read `[[position]]`'s z or w
+     /// ([`RenderCompiled::reads_position_depth`]).
+     reads_position_depth: bool,
+@@ -2085,7 +2086,7 @@ impl RenderCompiled {
+     fn of(
+         core: &Arc<Core>,
+         lowered: &RenderPipelineDescriptor,
+-        content: (u8, u64, [u128; 2], Chroma),
++        content: (u8, u64, StorageVariants, Chroma),
+         budget: &Budget,
+         bare: impl FnOnce() -> Result<RenderPipelineDescriptor, Error>,
+     ) -> Result<RenderCompiled, Error> {
+@@ -2146,7 +2147,7 @@ impl RenderCompiled {
+             colors: (d.color_attachments).map(|color| color.map(|c| c.pixel_format)),
+             class: PrimitiveTopologyClass::Unspecified,
+             indirect: d.support_indirect_command_buffers,
+-            made_for: (0, 0, [0; 2], Chroma::default()),
++            made_for: (0, 0, StorageVariants::default(), Chroma::default()),
+             // A mesh state lowers no function apart from its compile, so a fragment function of
+             // its AIR is taken to read it.
+             reads_position_depth: match &d.fragment {
+@@ -2909,12 +2910,37 @@ impl RenderCompiled {
          if topology == vk::PrimitiveTopology::PATCH_LIST {
              info = info.tessellation_state(&tessellation);
          }
@@ -513,7 +1398,7 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      }
  }
  
-@@ -2973,6 +2998,13 @@ fn stage_module(
+@@ -2973,6 +2999,13 @@ fn stage_module(
      // translator's are, for the features device creation enabled.
      let module = unsafe { core.device.create_shader_module(&info, None) }
          .map_err(Error::vulkan("vkCreateShaderModule"))?;
@@ -527,10 +1412,285 @@ index 63b1cdd6a74d4c71449f439f00995abbffec951f..655b666da34542a19911363e83e7342b
      Ok(Module {
          module,
          entry,
-diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -3040,7 +3073,7 @@ impl RenderPipelineState {
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let state = device.render_pipeline_state(
+             &descriptor,
+-            (arrays, 0, [0; 2], Chroma::default(), true),
++            (arrays, 0, StorageVariants::default(), Chroma::default(), true),
+             |samplers| match samplers == numbered.0.as_slice() {
+                 true => Ok(numbered.1.clone()),
+                 false => Err(refused()),
+@@ -3172,7 +3205,7 @@ impl RenderPipelineState {
+     pub(crate) fn for_draws(
+         &self,
+         device: &crate::Device,
+-        (words, srgb, chroma): (u64, [u128; 2], Chroma),
++        (words, storage, chroma): (u64, StorageVariants, Chroma),
+     ) -> Result<RenderPipelineState, Error> {
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let arrays = self.inner.compiled.draws.arrays;
+@@ -3183,7 +3216,7 @@ impl RenderPipelineState {
+         };
+         device.render_pipeline_state(
+             descriptor,
+-            (arrays, words, srgb, chroma, true),
++            (arrays, words, storage, chroma, true),
+             |samplers| match samplers == numbered.0.as_slice() {
+                 true => Ok(numbered.1.clone()),
+                 false => Err(crate::pipeline::gap(
+diff --git i/crates/metal2vulkan-runtime/src/render_encoder.rs w/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 61b0456130da71e8dff08825e847f6be9ac3fb5e..30e0146785d17b2ee9d4c51ce7a9eab7a8a64c7e 100644
+--- i/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ w/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -116,7 +116,7 @@ use crate::fence::Fence;
+ use crate::hazard::Access;
+ use crate::indirect::{IndirectCommandBuffer, UNCHECKED_BOUNDS};
+ use crate::kept::{Handle, Lent, Uncounted};
+-use crate::kernel_map::Chroma;
++use crate::kernel_map::{Chroma, StorageVariants};
+ use crate::memory::BlockId;
+ use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
+ use crate::over::{self, Reached};
+@@ -132,7 +132,7 @@ use crate::render::{
+ use crate::ring::{Placed, CHUNK};
+ use crate::sampler::SamplerState;
+ use crate::shadow::{self, Area, Copied, Held, Planned};
+-use crate::texture::{StorageGap, Texture, TextureInner, TextureObject};
++use crate::texture::{StorageGap, StorageTwinKind, Texture, TextureInner, TextureObject};
+ use crate::visibility::Results;
+ use ash::vk;
+ use metal2vulkan::bind::alpha_test_code;
+@@ -362,7 +362,7 @@ impl Facts {
+         tables: &[Tables; TABLES],
+         pass: &Pass,
+         declared: &Declarations,
+-        srgb: [u128; 2],
++        storage: StorageVariants,
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+         for &(binding, index) in &draws.bindings {
+@@ -405,8 +405,8 @@ impl Facts {
+             }
+         }
+         for &(table, slot, access) in &draws.textures {
+-            // A twin's storage view the content encodes the writes of.
+-            if srgb[table] >> slot & 1 == 1 {
++            // A twin's storage view the content converts the writes or reads of.
++            if storage.has(table, slot) {
+                 continue;
+             }
+             let read = draws.storage_reads.contains(&(table, slot));
+@@ -415,7 +415,16 @@ impl Facts {
+             let formatless = draws.formatless.contains(&(table, slot));
+             let unstored = match tables[table].texture(slot) {
+                 Some(texture) if stored => {
+-                    texture.storage_gap(formatless && access.writes(), formatless && read)
++                    if formatless
++                        && read
++                        && texture.storage_twin() == Some(StorageTwinKind::SwizzleBgra)
++                    {
++                        texture
++                            .storage_unread_gap()
++                            .or_else(|| texture.storage_gap(formatless && access.writes(), true))
++                    } else {
++                        texture.storage_gap(formatless && access.writes(), formatless && read)
++                    }
+                 }
+                 _ => None,
+             };
+@@ -884,9 +893,9 @@ pub struct RenderCommandEncoder {
+     /// The buffer slots `pipeline`'s content holds to 4, as
+     /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
+     words: u64,
+-    /// The texture slots whose writes `pipeline`'s content encodes, as
+-    /// [`RenderPipelineState::for_draws`] takes them; 0 where it is `base`.
+-    srgb: [u128; 2],
++    /// The texture slots whose writes or reads `pipeline`'s content converts through alias storage
++    /// views, as [`RenderPipelineState::for_draws`] takes them; empty where it is `base`.
++    storage: StorageVariants,
+     /// The 4:2:2 textures `pipeline`'s content decodes, as [`RenderPipelineState::for_draws`]
+     /// takes them; none where it is `base`.
+     chroma: Chroma,
+@@ -1033,7 +1042,7 @@ impl CommandBuffer {
+                     pipeline: None,
+                     base: None,
+                     words: 0,
+-                    srgb: [0; 2],
++                    storage: StorageVariants::default(),
+                     chroma: Chroma::default(),
+                     folded: false,
+                     factors: None,
+@@ -1172,6 +1181,9 @@ fn begin(
+         building.wrote_host();
+     }
+     // Every attachment over a Shared buffer is the pass's to write (`crate::coherence`).
++    for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
++        building.wrote_tracked_texture(texture);
++    }
+     if let Some(held) = building.coherence() {
+         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves().map(|r| &r.texture)) {
+             held.wrote(texture.shared_range(held.atom));
+@@ -1331,7 +1343,7 @@ impl RenderCommandEncoder {
+         self.pipeline = Some(state.clone());
+         self.base = Some(state);
+         self.words = 0;
+-        self.srgb = [0; 2];
++        self.storage = StorageVariants::default();
+         self.chroma = Chroma::default();
+         self.folded = false;
+         self.route_draws();
+@@ -1447,14 +1459,31 @@ impl RenderCommandEncoder {
+         if chroma.plane_handles && !base.lowers_every_stage() {
+             return Err(unplaned());
+         }
+-        let mut srgb = [0u128; 2];
++        let mut storage = StorageVariants::default();
+         for &(table, slot, access) in &draws.textures {
+-            let encodes = lowered[table]
+-                && access.writes()
+-                && !draws.storage_reads.contains(&(table, slot))
+-                && (self.tables[table].texture(slot)).is_some_and(|t| t.encodes());
+-            if encodes {
+-                srgb[table] |= 1 << slot;
++            if !lowered[table] {
++                continue;
++            }
++            let read = draws.storage_reads.contains(&(table, slot));
++            let stored = access != Access::Read || read;
++            let Some(t) = self.tables[table].texture(slot) else {
++                continue;
++            };
++            match t.storage_twin() {
++                Some(StorageTwinKind::Srgb) if access.writes() && !read => {
++                    storage.srgb[table] |= 1 << slot;
++                }
++                Some(StorageTwinKind::SrgbBgra) if access.writes() && !read => {
++                    storage.srgb[table] |= 1 << slot;
++                    storage.bgra[table] |= 1 << slot;
++                }
++                Some(StorageTwinKind::SwizzleBgra) if stored => {
++                    let formatless = draws.formatless.contains(&(table, slot));
++                    if !(formatless && read && t.storage_unread_gap().is_some()) {
++                        storage.bgra[table] |= 1 << slot;
++                    }
++                }
++                _ => {}
+             }
+         }
+         let mut words = 0;
+@@ -1472,16 +1501,18 @@ impl RenderCommandEncoder {
+             }
+         }
+         let words = words & lowers;
+-        if (words, srgb, chroma, self.fold) == (self.words, self.srgb, self.chroma, self.folded) {
++        if (words, storage, chroma, self.fold)
++            == (self.words, self.storage, self.chroma, self.folded)
++        {
+             return Ok(());
+         }
+-        let drawn = match (words, srgb, chroma.any()) {
+-            (0, [0, 0], false) => base,
++        let drawn = match (words, storage.is_empty(), chroma.any()) {
++            (0, true, false) => base,
+             _ => {
+                 let device = &(self.building.as_ref())
+                     .expect("an encoder holds its command buffer's recording until it ends")
+                     .device;
+-                let made = base.for_draws(device, (words, srgb, chroma))?;
++                let made = base.for_draws(device, (words, storage, chroma))?;
+                 // SAFETY: the encoder holds the borrow, and it ends before its command buffer
+                 // commits.
+                 unsafe { self.building().lend_render_pipeline(&made) }
+@@ -1497,7 +1528,7 @@ impl RenderCommandEncoder {
+         };
+         self.pipeline = Some(drawn);
+         self.words = words;
+-        self.srgb = srgb;
++        self.storage = storage;
+         self.chroma = chroma;
+         self.folded = self.fold;
+         self.push_filled = false;
+@@ -2357,6 +2388,7 @@ impl RenderCommandEncoder {
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
++        building.wrote_tracked_buffer(&**buffer);
+         if let Some(held) = building.coherence() {
+             held.wrote(buffer.shared_range(held.atom));
+         }
+@@ -2895,8 +2927,14 @@ impl RenderCommandEncoder {
+         };
+         // What it writes of Shared memory is settled before the host sees its progress, where
+         // the Shared type is not host-coherent (`crate::coherence`).
+-        if let Some(held) = self.building().coherence() {
+-            if access.writes() {
++        if access.writes() {
++            let building = self.building();
++            match resource {
++                Resource::Buffer(buffer) => building.wrote_tracked_buffer(buffer),
++                Resource::Texture(texture) => building.wrote_tracked_texture(texture),
++                Resource::IndirectCommandBuffer(_) => {}
++            }
++            if let Some(held) = building.coherence() {
+                 held.wrote(match resource {
+                     Resource::Buffer(buffer) => buffer.shared_range(held.atom),
+                     Resource::Texture(texture) => texture.shared_range(held.atom),
+@@ -3626,9 +3664,27 @@ impl RenderCommandEncoder {
+         let draws = &compiled.draws;
+         if !self.facts.held {
+             self.facts
+-                .find(draws, &self.tables, &self.pass, &self.declared, self.srgb)?;
++                .find(draws, &self.tables, &self.pass, &self.declared, self.storage)?;
+             // The Shared memory its bound slots write, once for the facts: the bindings are the
+             // same until they change, which finds the facts again (`crate::coherence`).
++            if draws.writes_memory {
++                if let Some(building) = self.building.as_mut() {
++                    for &(table, slot, access) in &draws.buffers {
++                        if access.writes() {
++                            if let Some(buffer) = self.tables[table].buffer(slot) {
++                                building.wrote_tracked_buffer(buffer);
++                            }
++                        }
++                    }
++                    for &(table, slot, access) in &draws.textures {
++                        if access.writes() {
++                            if let Some(texture) = self.tables[table].texture(slot) {
++                                building.wrote_tracked_texture(texture);
++                            }
++                        }
++                    }
++                }
++            }
+             if self.facts.host {
+                 if let Some(held) = (self.building.as_mut()).and_then(Building::coherence) {
+                     for range in shared_writes(draws, &self.tables, held.atom) {
+@@ -4922,12 +4978,15 @@ impl RenderCommandEncoder {
+             return;
+         };
+         let draws = &state.inner.compiled.draws;
+-        (self.building.as_mut())
+-            .expect("an encoder holds its command buffer's recording until it ends")
+-            .overs_after(
+-                slots(draws, &self.tables, &self.declared.each, true, true),
+-                draws.writes_unbound || (commands && draws.writes_memory),
+-            );
++        let unbound_reads = draws.reads_unbound || draws.writes_unbound || commands;
++        let unbound_writes = draws.writes_unbound || (commands && draws.writes_memory);
++        let building = (self.building.as_mut())
++            .expect("an encoder holds its command buffer's recording until it ends");
++        building.note_unbound(unbound_reads, unbound_writes);
++        building.overs_after(
++            slots(draws, &self.tables, &self.declared.each, true, true),
++            unbound_writes,
++        );
+     }
+ 
+     /// Records the dynamic state that changed since the last draw, and the draw's topology and
+diff --git i/crates/metal2vulkan-runtime/src/submit.rs w/crates/metal2vulkan-runtime/src/submit.rs
 index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fba000e345 100644
---- a/crates/metal2vulkan-runtime/src/submit.rs
-+++ b/crates/metal2vulkan-runtime/src/submit.rs
+--- i/crates/metal2vulkan-runtime/src/submit.rs
++++ w/crates/metal2vulkan-runtime/src/submit.rs
 @@ -1570,7 +1570,8 @@ impl Work {
              // SAFETY: the upload's command buffer is recording, under the lock; `held` holds the
              // buffer, which has every usage, `start..end` lies in it, and `zeros` is what
@@ -541,10 +1701,23 @@ index 66108619bb8535f99482214ce4087aab59bd03ca..4e6038dd23655a1837c1c361910655fb
          })
      }
  
-diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+diff --git i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs w/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
+index 4c5a08d55aa29283e0aa51aa41dd8d04a943d919..0f14445b8cd07e38a1a1269feee182701c50aa67 100644
+--- i/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
++++ w/crates/metal2vulkan-runtime/src/tests/chroma_makes.rs
+@@ -75,7 +75,7 @@ mod on_device {
+                     slots: [0, *slots],
+                     ..Chroma::default()
+                 };
+-                let decoded = (state.for_draws(&device, (0, [0; 2], chroma)))
++                let decoded = (state.for_draws(&device, (0, crate::kernel_map::StorageVariants::default(), chroma)))
+                     .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                 let after = device.counters().metrics();
+                 let contents = after.chroma_contents - before.chroma_contents;
+diff --git i/crates/metal2vulkan-runtime/src/tests/floor.rs w/crates/metal2vulkan-runtime/src/tests/floor.rs
 index 945e7bf920e5e959858539e5310fac73acf213fc..2c36c8b10d9d3a241c1b0a9028c03e96337f255d 100644
---- a/crates/metal2vulkan-runtime/src/tests/floor.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+--- i/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ w/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -484,7 +484,7 @@ fn each_missing_feature_is_named() {
      const CORE: &str = "VkPhysicalDeviceFeatures";
      const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
@@ -588,10 +1761,23 @@ index 945e7bf920e5e959858539e5310fac73acf213fc..2c36c8b10d9d3a241c1b0a9028c03e96
  /// A device without `alphaToOne` is above the floor, and neither it nor the translator's
  /// description is given the feature, so the translator refuses `alphaToOneEnabled` there
  /// (`Feature::AlphaToOne`); a device that reports it is given it, and the translator sees it.
-diff --git a/crates/metal2vulkan-runtime/src/tests/memory.rs b/crates/metal2vulkan-runtime/src/tests/memory.rs
+diff --git i/crates/metal2vulkan-runtime/src/tests/kernel_map.rs w/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+index 94261c14f207058a65217150efcb89b17c2cf7c0..5bb8a176d7b88e33db82567a8f0dde6f424f76d7 100644
+--- i/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
++++ w/crates/metal2vulkan-runtime/src/tests/kernel_map.rs
+@@ -196,7 +196,7 @@ mod on_device {
+             let key = |descriptor: &ComputePipelineDescriptor| KernelKey {
+                 pipeline: core.translator.compute_pipeline_key(descriptor),
+                 required: descriptor.required_threads_per_threadgroup,
+-                srgb: [0; 2],
++                storage: crate::kernel_map::StorageVariants::default(),
+                 words: 0,
+                 arrays: 0,
+                 chroma: crate::kernel_map::Chroma::default(),
+diff --git i/crates/metal2vulkan-runtime/src/tests/memory.rs w/crates/metal2vulkan-runtime/src/tests/memory.rs
 index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201d3203667 100644
---- a/crates/metal2vulkan-runtime/src/tests/memory.rs
-+++ b/crates/metal2vulkan-runtime/src/tests/memory.rs
+--- i/crates/metal2vulkan-runtime/src/tests/memory.rs
++++ w/crates/metal2vulkan-runtime/src/tests/memory.rs
 @@ -13,10 +13,32 @@
  //! outside its buffers, and that
  //! teardown frees everything with the gauges at zero.
@@ -626,10 +1812,476 @@ index d6945d81aca42b5bf05a4bca3d55ba9625e6efe9..463562a6ee7c7cd1eac198593ee87201
  #[test]
  fn a_zero_fill_fills_whole_words_and_copies_the_bytes_outside_them() {
      let fill = |fill: Option<(u64, u64)>, copies: &[(u64, u64)]| Plan {
-diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+diff --git i/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs w/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
+index 8bc264dcd4628038f0cbd4775d2b90de1a32f20f..cc54de6c7d8752b17d043e6de0817d0f9bde96fa 100644
+--- i/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
++++ w/crates/metal2vulkan-runtime/src/tests/srgb_twin.rs
+@@ -233,7 +233,9 @@ mod on_device {
+                 let texture = texture(name, &device, format, 1 + at as u32);
+                 let usage = texture.object().image_usage();
+                 let extended = usage.contains(vk::ImageUsageFlags::STORAGE);
+-                let stores = stores(&device, twin);
++                let stores = stores(&device, twin)
++                    || (format == PixelFormat::BGRA8UnormSRGB
++                        && stores(&device, vk::Format::R8G8B8A8_UNORM));
+                 assert_eq!(
+                     texture.encodes(),
+                     stores && extended,
+@@ -328,6 +330,7 @@ mod on_device {
+                 (dispatch(&device, state, texture, &values, &width))
+                     .unwrap_or_else(|error| panic!("{name}: {error}"));
+             };
++            let bgra_direct = stores(&device, vk::Format::B8G8R8A8_UNORM);
+             let (start, begun, encoded) = (lowered(), nanos(), at_encode());
+             run(&float, &rgba);
+             let (each, variant) = (lowered() - start, nanos() - begun);
+@@ -336,7 +339,9 @@ mod on_device {
+                 each > 0,
+                 "{name}: the variant lowered at its first dispatch"
+             );
+-            run(&float, &bgra);
++            if bgra_direct {
++                run(&float, &bgra);
++            }
+             run(&float, &unorm);
+             assert_eq!(lowered() - start, each, "{name}: one variant, kept");
+             assert_eq!(at_encode() - encoded, 1, "{name}: a reuse makes nothing");
+@@ -537,10 +542,16 @@ mod on_device {
+                     "{name}: {writer}: the note"
+                 );
+                 let makes = at_encode() - made;
++                let bgra_direct = stores(&device, vk::Format::B8G8R8A8_UNORM);
++                let expected_makes = match (twins, bgra_direct) {
++                    (0, _) => 0,
++                    (2, false) => 2,
++                    _ => 1,
++                };
+                 assert_eq!(
+                     makes,
+-                    u64::from(twins > 0),
+-                    "{name}: {writer}: one variant made at the first draw onto a twin, kept"
++                    expected_makes,
++                    "{name}: {writer}: variants made at first draw onto twins, kept"
+                 );
+                 if twins > 0 {
+                     println!(
+@@ -584,11 +595,14 @@ mod on_device {
+                 (draw(&device, (state, true), texture, &values, &width))
+                     .unwrap_or_else(|error| panic!("{name}: {error}"));
+             };
++            let bgra_direct = stores(&device, vk::Format::B8G8R8A8_UNORM);
+             let (begun, encoded) = (nanos(), at_encode());
+             run(&float, &rgba);
+             let variant = nanos() - begun;
+             assert_eq!(at_encode() - encoded, 1, "{name}: one make at encode");
+-            run(&float, &bgra);
++            if bgra_direct {
++                run(&float, &bgra);
++            }
+             run(&float, &unorm);
+             assert_eq!(at_encode() - encoded, 1, "{name}: a reuse makes nothing");
+             assert_eq!(entries(), 2, "{name}: the state's content and its variant");
+diff --git i/crates/metal2vulkan-runtime/src/tests/storage_element.rs w/crates/metal2vulkan-runtime/src/tests/storage_element.rs
+index f592aaf7c35c920a918faeb8273c40c716cb65ee..8d62d7f5b69b3decfaf87aa907e9c896d299c746 100644
+--- i/crates/metal2vulkan-runtime/src/tests/storage_element.rs
++++ w/crates/metal2vulkan-runtime/src/tests/storage_element.rs
+@@ -1270,4 +1270,124 @@ declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float
+             }
+         });
+     }
++
++    /// A `BGRA8Unorm` texture (plain, mip view, and `BGR10A2Unorm`) written through `access::write`
++    /// and `access::read_write` and read back through both `access::read` and `access::read_write`:
++    /// on devices without direct BGRA storage (such as PowerVR), writes and reads run through the
++    /// RGBA storage twin with red and blue swizzled in the shader, storing exact BGRA bytes.
++    #[test]
++    fn every_device_writes_and_reads_bgra_storage_textures_with_swizzled_twin() {
++        let Some(library) = library() else {
++            return;
++        };
++        each_device("bgra storage", |name, _, device| {
++            let _grant = (device.grant_indices(IndexClass::Texture, 1, 8))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let write = state(&device, &library, "rrp_sw_write_f");
++            let rwwrite = state(&device, &library, "rrp_sw_rwwrite_f");
++            let read = state(&device, &library, "rrp_sw_read_f");
++            let rwread = state(&device, &library, "rrp_sw_rwread_f");
++            let mut buffers = Buffers::new(&device);
++            let mut arena = Arena::new(&device);
++            let out = arena.buffer();
++
++            // 1. Plain 2-mip BGRA8Unorm texture: write (R=0.8, G=0.4, B=0.2, A=1.0) to mip 0.
++            let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, 4, 4);
++            d.mipmap_level_count = 2;
++            d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++            d.storage_mode = StorageMode::Shared;
++            let tex =
++                (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
++            let v1: [f32; 4] = [0.8, 0.4, 0.2, 1.0];
++            let v1_bytes: Vec<u8> = v1.iter().flat_map(|v| v.to_le_bytes()).collect();
++            let v1_buf = buffers.of(&device, &v1_bytes);
++            (dispatch(&device, &write, &tex, &v1_buf))
++                .unwrap_or_else(|error| panic!("{name}: BGRA8Unorm write: {error}"));
++            let mut pixel = [0u8; 4];
++            let one = Region {
++                origin: [0, 0, 0],
++                size: [1, 1, 1],
++            };
++            (tex.get_bytes(&mut pixel, 4, 4, one, 0, 0))
++                .unwrap_or_else(|error| panic!("{name}: get_bytes: {error}"));
++            // BGRA byte order: [B=51, G=102, R=204, A=255]
++            for (ch, (&got, want)) in pixel.iter().zip([51u8, 102, 204, 255]).enumerate() {
++                assert!(
++                    got.abs_diff(want) <= 1,
++                    "{name}: BGRA8Unorm write byte {ch}: got {got}, want {want} (pixel {pixel:?})"
++                );
++            }
++            // Verify sampled read and read_write storage read return (R=0.8, G=0.4, B=0.2, A=1.0).
++            for (label, k) in [("read", &read), ("rwread", &rwread)] {
++                (dispatch(&device, k, &tex, &out))
++                    .unwrap_or_else(|error| panic!("{name}: BGRA8Unorm {label}: {error}"));
++                let contents = out.contents().expect("shared out");
++                let mut fbytes = [0u8; 16];
++                // SAFETY: `out` is Shared and at least 16 bytes; dispatch finished.
++                unsafe { std::ptr::copy_nonoverlapping(contents.as_ptr(), fbytes.as_mut_ptr(), 16) };
++                let got: [f32; 4] = [
++                    f32::from_le_bytes(fbytes[0..4].try_into().unwrap()),
++                    f32::from_le_bytes(fbytes[4..8].try_into().unwrap()),
++                    f32::from_le_bytes(fbytes[8..12].try_into().unwrap()),
++                    f32::from_le_bytes(fbytes[12..16].try_into().unwrap()),
++                ];
++                for ch in 0..4 {
++                    assert!(
++                        (got[ch] - v1[ch]).abs() <= 0.01,
++                        "{name}: BGRA8Unorm {label} ch {ch}: got {:?}, want {v1:?}",
++                        got
++                    );
++                }
++            }
++
++            // 2. read_write write to mip-1 view with (R=0.2, G=0.6, B=0.8, A=1.0).
++            let mip1 = tex
++                .new_texture_view(PixelFormat::BGRA8Unorm, TextureType::Type2D, 1..2, 0..1, Some(2))
++                .unwrap_or_else(|error| panic!("{name}: BGRA8Unorm mip1 view: {error}"));
++            let v2: [f32; 4] = [0.2, 0.6, 0.8, 1.0];
++            let v2_bytes: Vec<u8> = v2.iter().flat_map(|v| v.to_le_bytes()).collect();
++            let v2_buf = buffers.of(&device, &v2_bytes);
++            (dispatch(&device, &rwwrite, &mip1, &v2_buf))
++                .unwrap_or_else(|error| panic!("{name}: BGRA8Unorm mip1 rwwrite: {error}"));
++            (tex.get_bytes(&mut pixel, 4, 4, one, 1, 0))
++                .unwrap_or_else(|error| panic!("{name}: mip1 get_bytes: {error}"));
++            // BGRA byte order: [B=204, G=153, R=51, A=255]
++            for (ch, (&got, want)) in pixel.iter().zip([204u8, 153, 51, 255]).enumerate() {
++                assert!(
++                    got.abs_diff(want) <= 1,
++                    "{name}: BGRA8Unorm mip1 byte {ch}: got {got}, want {want} (pixel {pixel:?})"
++                );
++            }
++
++            // 3. BGR10A2Unorm write & sampled read check.
++            let mut d10 =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGR10A2Unorm, 2, 2);
++            d10.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++            d10.storage_mode = StorageMode::Shared;
++            let tex10 = (device.new_texture(&d10, Some(3)))
++                .unwrap_or_else(|error| panic!("{name}: BGR10A2Unorm: {error}"));
++            (dispatch(&device, &write, &tex10, &v1_buf))
++                .unwrap_or_else(|error| panic!("{name}: BGR10A2Unorm write: {error}"));
++            (dispatch(&device, &read, &tex10, &out))
++                .unwrap_or_else(|error| panic!("{name}: BGR10A2Unorm read: {error}"));
++            let contents = out.contents().expect("shared out");
++            let mut fbytes = [0u8; 16];
++            unsafe { std::ptr::copy_nonoverlapping(contents.as_ptr(), fbytes.as_mut_ptr(), 16) };
++            let got10: [f32; 4] = [
++                f32::from_le_bytes(fbytes[0..4].try_into().unwrap()),
++                f32::from_le_bytes(fbytes[4..8].try_into().unwrap()),
++                f32::from_le_bytes(fbytes[8..12].try_into().unwrap()),
++                f32::from_le_bytes(fbytes[12..16].try_into().unwrap()),
++            ];
++            for ch in 0..4 {
++                assert!(
++                    (got10[ch] - v1[ch]).abs() <= 0.01,
++                    "{name}: BGR10A2Unorm read ch {ch}: got {:?}, want {v1:?}",
++                    got10
++                );
++            }
++            drop((mip1, tex, tex10));
++            println!("{name}: BGRA8Unorm (plain + mip view + read_write) and BGR10A2Unorm storage passed");
++        });
++    }
+ }
+diff --git i/crates/metal2vulkan-runtime/src/texture.rs w/crates/metal2vulkan-runtime/src/texture.rs
+index 535f1eed0ad0d026ef1a68341b5dcdcccb1d3fc4..117e9730d6001e5433b34f3f45ade5df1a2a8212 100644
+--- i/crates/metal2vulkan-runtime/src/texture.rs
++++ w/crates/metal2vulkan-runtime/src/texture.rs
+@@ -240,10 +240,10 @@ pub(crate) struct TextureInner {
+     format: vk::Format,
+     /// Its views' format reads as storage without a format ([`Plan`]'s `storage_reads`).
+     storage_reads: bool,
+-    /// The UNORM twin format its storage element views, for an 8-bit sRGB texture made for
+-    /// shader writes ([`Plan`]'s `twin`): a function writes it only through a slot of its sRGB
+-    /// variant, which encodes ([`TextureObject::encodes`]).
+-    twin: Option<vk::Format>,
++    /// The alias storage view format and conversion kind for a texture whose own format is not
++    /// stored directly (`Plan`'s `twin`): 8-bit sRGB UNORM twin (`Srgb`), BGRA8/BGR10A2 RGBA twin
++    /// (`SwizzleBgra`), or `BGRA8UnormSRGB`'s `R8G8B8A8_UNORM` twin (`SrgbBgra`).
++    twin: Option<StorageTwin>,
+     /// The usage its views take where their format is not the image's, or the image is extended
+     /// for its views' storage ([`Plan`]'s `extended`) (`VkImageViewUsageCreateInfo`): the image's
+     /// that the format's features hold. `None` where its views take the image's.
+@@ -2702,11 +2702,10 @@ struct Plan {
+     read: bool,
+     /// Whether the texture has a storage view.
+     storage: bool,
+-    /// The format of an 8-bit sRGB texture's storage view: its UNORM twin's
+-    /// (`metal::format::srgb_raw_twin`), which the image lists and is extended for, as no sRGB
+-    /// format is stored through its own view ([`stores`]). Its writes encode in the shader
+-    /// (`LoweringInputs::srgb_storage`).
+-    twin: Option<vk::Format>,
++    /// The alias storage view of a texture whose own format is not stored directly (`storage_twin`):
++    /// an 8-bit sRGB UNORM twin (`Srgb`), a BGRA8/BGR10A2 RGBA twin (`SwizzleBgra`), or
++    /// `BGRA8UnormSRGB`'s `R8G8B8A8_UNORM` twin (`SrgbBgra`).
++    twin: Option<StorageTwin>,
+     /// Whether a storage view of the plan's format reads without a format: the format's
+     /// `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`, the format query a translator's
+     /// storage read by the formats' own bits takes, which a device without
+@@ -3717,7 +3716,20 @@ fn planned(
+         return Err(gap(TextureFormatCause::SecondPlane));
+     }
+     let profile = core.translator.profile();
+-    let (mut view_formats, stored) = view_formats(profile, pf, usage, &plan);
++    let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
++    let twin_candidate = (extend && !plan.storage && written)
++        .then(|| storage_twin(profile, pf, usage))
++        .flatten();
++    let (mut view_formats, mut stored) = view_formats(profile, pf, usage, &plan);
++    if let Some(twin) = twin_candidate {
++        if view_formats.is_empty() {
++            view_formats.push(plan.format);
++        }
++        if !view_formats.contains(&twin.format) {
++            view_formats.push(twin.format);
++        }
++        stored = true;
++    }
+     // A texture that renders through its word is an image of the word's format that lists its
+     // own (`Plan::attachment_word`).
+     if let Some(word) = plan.attachment_word {
+@@ -3730,14 +3742,13 @@ fn planned(
+         }
+     }
+     plan.view_formats = view_formats;
+-    plan.extended = extend
+-        && stored
+-        && !plan.storage
+-        && usage.contains(TextureUsage::SHADER_WRITE)
+-        && !multisampled(d.texture_type);
++    plan.extended = extend && stored && !plan.storage && written;
+     if plan.extended {
+         plan.usage |= vk::ImageUsageFlags::STORAGE;
+-        plan.twin = srgb_twin(profile, pf, usage).filter(|twin| plan.view_formats.contains(twin));
++        plan.twin = twin_candidate.filter(|twin| plan.view_formats.contains(&twin.format));
++        if let Some(twin) = plan.twin {
++            plan.storage_reads = twin.storage_reads;
++        }
+     }
+     // A square 2D array of six slices or more is made cube-compatible where the device's image
+     // format query takes the flag (`Plan::cube`).
+@@ -3960,18 +3971,55 @@ fn stores(profile: &metal2vulkan::device::DeviceProfile, mapping: &formats::Form
+         && profile.supports_format(mapping.format, FormatUsage::StorageImageWriteWithoutFormat)
+ }
+ 
+-/// The format of the storage view of a texture of `pf` and `usage` made for shader writes where
+-/// `pf` is an 8-bit sRGB format: its UNORM twin's (`metal::format::srgb_raw_twin`) where the
+-/// device stores the twin ([`stores`]). A function writes it through the twin's codes, encoded in
+-/// the shader (`LoweringInputs::srgb_storage`).
+-fn srgb_twin(
++/// The alias storage view of a texture of `pf` and `usage` made for shader writes whose own format
++/// is not stored directly (`!plan.storage`):
++/// - 8-bit sRGB formats through their UNORM twin (`StorageTwinKind::Srgb`), or `BGRA8UnormSRGB`
++///   through `R8G8B8A8_UNORM` (`StorageTwinKind::SrgbBgra`) where `B8G8R8A8_UNORM` is not stored;
++/// - `BGRA8Unorm` through `R8G8B8A8_UNORM` and `BGR10A2Unorm` through `A2B10G10R10_UNORM_PACK32`
++///   (`StorageTwinKind::SwizzleBgra`) where the BGRA format is not stored directly.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub(crate) enum StorageTwinKind {
++    Srgb,
++    SwizzleBgra,
++    SrgbBgra,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct StorageTwin {
++    pub(crate) format: vk::Format,
++    pub(crate) kind: StorageTwinKind,
++    pub(crate) storage_reads: bool,
++}
++
++fn storage_twin(
+     profile: &metal2vulkan::device::DeviceProfile,
+     pf: PixelFormat,
+     usage: TextureUsage,
+-) -> Option<vk::Format> {
+-    let twin = formats::srgb_raw_twin(pf)?;
+-    let mapping = formats::vk_format(twin, &formats::texture_usages(twin, usage), profile).ok()?;
+-    stores(profile, &mapping).then(|| mapping.format.into())
++) -> Option<StorageTwin> {
++    let check = |twin_pf, kind| {
++        let mapping =
++            formats::vk_format(twin_pf, &formats::texture_usages(twin_pf, usage), profile).ok()?;
++        stores(profile, &mapping).then(|| StorageTwin {
++            format: mapping.format.into(),
++            kind,
++            storage_reads: profile
++                .supports_format(mapping.format, FormatUsage::StorageImageReadWithoutFormat),
++        })
++    };
++    if let Some(twin) = formats::srgb_raw_twin(pf) {
++        if let Some(found) = check(twin, StorageTwinKind::Srgb) {
++            return Some(found);
++        }
++        if pf == PixelFormat::BGRA8UnormSRGB {
++            return check(PixelFormat::RGBA8Unorm, StorageTwinKind::SrgbBgra);
++        }
++        return None;
++    }
++    match pf {
++        PixelFormat::BGRA8Unorm => check(PixelFormat::RGBA8Unorm, StorageTwinKind::SwizzleBgra),
++        PixelFormat::BGR10A2Unorm => check(PixelFormat::RGB10A2Unorm, StorageTwinKind::SwizzleBgra),
++        _ => None,
++    }
+ }
+ 
+ /// Whether textures of `texture_type` are multisampled, which Metal's shaders only read (the
+@@ -4998,8 +5046,8 @@ impl Made {
+             ),
+             _ => None,
+         };
+-        // An sRGB texture's storage view is its UNORM twin's, of the storage usage alone.
+-        let twin = (plan.twin).map(|twin| (twin, Some(vk::ImageUsageFlags::STORAGE)));
++        // An alias-stored texture's storage view is its twin's, of the storage usage alone.
++        let twin = (plan.twin).map(|twin| (twin.format, Some(vk::ImageUsageFlags::STORAGE)));
+         let storage = match plan.storage.then_some((plan.format, own)).or(twin) {
+             Some(format) => Some(view(
+                 storage_view_type(shape.view_type),
+@@ -5634,9 +5682,9 @@ impl TextureInner {
+         let [level, layer] = self.base();
+         let image = self.imaged().image;
+         let storage = vk::ImageUsageFlags::STORAGE;
+-        // An sRGB texture's level views are its UNORM twin's, as its storage element is.
++        // An alias-stored texture's level views are its twin's, as its storage element is.
+         let (format, usage) = match self.twin {
+-            Some(twin) => (twin, Some(storage)),
++            Some(twin) => (twin.format, Some(storage)),
+             None => (self.format, (self.views_usage).map(|usage| usage & storage)),
+         };
+         let mut views = Vec::with_capacity(levels as usize);
+@@ -6066,15 +6114,18 @@ impl Texture {
+         // An 8-bit sRGB texture's storage view is its UNORM twin's, not of its own format.
+         let root = (inner.view.as_ref()).map_or(inner, |view| &view.parent);
+         let extended = plan.storage && (image.storage.is_none() || root.twin.is_some());
+-        // An 8-bit sRGB view's storage view is its UNORM twin's, where the image lists the twin
+-        // and takes the storage usage (`Plan`'s `twin`).
++        // An alias-stored view's storage view is its twin's, where the view's own format is not
++        // stored directly and the image lists the twin and takes the storage usage (`Plan`'s `twin`).
+         let profile = inner.core.translator.profile();
+         let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
+-        let twin = (written
+-            .then(|| srgb_twin(profile, d.pixel_format, usage))
++        let twin = ((!plan.storage && written)
++            .then(|| storage_twin(profile, d.pixel_format, usage))
+             .flatten())
+-        .filter(|twin| image.view_formats.contains(twin))
++        .filter(|twin| image.view_formats.contains(&twin.format))
+         .filter(|_| image.usage.contains(vk::ImageUsageFlags::STORAGE));
++        if let Some(twin) = twin {
++            plan.storage_reads = twin.storage_reads;
++        }
+         if !usable.contains(vk::ImageUsageFlags::SAMPLED) {
+             plan.sampled = None;
+         }
+@@ -6099,7 +6150,7 @@ impl Texture {
+                 false => shape.view_type,
+             };
+             let (format, usage) = match twin.filter(|_| stored) {
+-                Some(twin) => (twin, Some(role)),
++                Some(twin) => (twin.format, Some(role)),
+                 None => (plan.format, views_usage.map(|usage| usage & role)),
+             };
+             // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
+@@ -7625,13 +7676,26 @@ pub(crate) trait TextureObject {
+         (written && !stored).then_some(d.pixel_format)
+     }
+ 
+-    /// Whether its storage element is an 8-bit sRGB texture's UNORM twin's view ([`Plan`]'s
+-    /// `twin`), which a kernel's write at a slot encodes under the kernel's sRGB variant
+-    /// (`LoweringInputs::srgb_storage`).
++    /// Whether its storage element is an alias twin's view ([`Plan`]'s `twin`), which only a
++    /// lowered variant reaches.
+     fn encodes(&self) -> bool {
+         self.object().twin.is_some()
+     }
+ 
++    /// The kind of alias storage view held, if any (`StorageTwinKind`).
++    fn storage_twin(&self) -> Option<StorageTwinKind> {
++        self.object().twin.map(|twin| twin.kind)
++    }
++
++    /// Where an alias-stored texture's twin view cannot be read without a format.
++    fn storage_unread_gap(&self) -> Option<StorageGap> {
++        self.unread().map(|pixel_format| StorageGap {
++            pixel_format,
++            case: StorageElementCase::ReadWithoutFormat,
++            backing: self.backing(),
++        })
++    }
++
+     /// Whether it is a view with a storage element through the storage usage its image took for
+     /// the view's format alone (`View`'s `extended`), which
+     /// [`Metrics::extended_view_dispatches`](crate::Metrics::extended_view_dispatches) counts.
+@@ -7898,6 +7962,30 @@ pub(crate) trait TextureObject {
+         })
+     }
+ 
++    /// Whether its backing Shared buffer lies in a host-tracked block (`Device::take_tracked_block`).
++    fn is_host_tracked(&self) -> bool {
++        (self.object().named.as_ref()).is_some_and(|named| named.buffer.is_host_tracked())
++    }
++
++    /// The block ID if this texture lies in a host-tracked block (buffer or heap).
++    fn host_tracked_block_id(&self) -> Option<crate::BlockId> {
++        if let Some(named) = self.object().named.as_ref() {
++            return named.buffer.host_tracked_block_id();
++        }
++        if let Some(image) = self.object().image_of() {
++            if let Some(Under::Heap { block, .. }) = &image._under {
++                return block.host_tracked.then_some(block.memory.id);
++            }
++        }
++        None
++    }
++
++    /// Whether a shader or render pass may write this texture (copying back to its buffer).
++    fn writes_over(&self) -> bool {
++        usage_taken(&self.object().descriptor)
++            .intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
++    }
++
+     /// The buffer it lies over, in any form: a texture made over a buffer, a view of one, a
+     /// texture buffer. An encoder that names it names that buffer (`crate::capture::Names`).
+     fn over_buffer(&self) -> Option<&Arc<BufferInner>> {
+@@ -7947,7 +8035,7 @@ pub(crate) trait TextureObject {
+             shared: named.buffer.is_shared(),
+             class: device_copy.is_none().then_some(block.memory.class),
+             imported: device_copy.is_none() && block.memory.imported(),
+-            exported: device_copy.is_none() && block.memory.exported(),
++            exported: device_copy.is_none() && (block.memory.exported() || block.host_tracked),
+             kind: OverCopyKind {
+                 cause,
+                 pixel_format: d.pixel_format,
+diff --git i/crates/metal2vulkan-validation/profiles/runtime-floor.json w/crates/metal2vulkan-validation/profiles/runtime-floor.json
 index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..ee90c5938cb479ed51af83c7ef429dd058dadff8 100644
---- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
-+++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+--- i/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ w/crates/metal2vulkan-validation/profiles/runtime-floor.json
 @@ -1182,8 +1182,7 @@
            "shaderSubgroupExtendedTypes": true,
            "timelineSemaphore": true,
@@ -640,3 +2292,29 @@ index 0fbcc07c063a70c43c4e64fd9a0e6a5a28fcd0bc..ee90c5938cb479ed51af83c7ef429dd0
          },
          "VkPhysicalDeviceVulkan13Features": {
            "subgroupSizeControl": true,
+diff --git i/crates/metal2vulkan/src/lower/texture/slot.rs w/crates/metal2vulkan/src/lower/texture/slot.rs
+index 0f80763734f51b5917af7f1fd6be0720ef3c6ba7..b66c369237b7332c1cf9b24adc7e4708b2bd8c78 100644
+--- i/crates/metal2vulkan/src/lower/texture/slot.rs
++++ w/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1276,13 +1276,18 @@ impl SlotPlan {
+ /// an element of the array without a format: the runtime holds such a texture's UNORM twin there.
+ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
+     let storage = decl.usage == ImageUsage::Storage;
+-    let srgb = storage
+-        && decl.class == StorageImageClass::SrgbEncode
++    let converted = storage
++        && matches!(
++            decl.class,
++            StorageImageClass::SrgbEncode
++                | StorageImageClass::SwizzleBgra
++                | StorageImageClass::SrgbEncodeBgra
++        )
+         && decl.format == crate::spv::ImageFormat::Unknown;
+     let plain = !(decl.cube_as_array && !storage)
+         && decl.extended.is_none()
+         && !decl.x_channel
+-        && (decl.class == StorageImageClass::Identity || srgb);
++        && (decl.class == StorageImageClass::Identity || converted);
+     let dim = match decl.dim {
+         Dim::D1 => SymDim::D1,
+         Dim::D2 => SymDim::D2,
