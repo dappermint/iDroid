@@ -41,6 +41,27 @@ namespace idroid::proc {
 const char* g_guest_env[16];
 int g_nguest_env = 0;
 const char* g_panel_env = nullptr;
+
+struct InjectRule {
+  char name[64];
+  char path[256];
+};
+constexpr int kMaxInjects = 32;
+InjectRule g_injects[kMaxInjects];
+int g_ninjects = 0;
+
+void add_inject(const char* spec) {
+  if (!spec || g_ninjects >= kMaxInjects) return;
+  const char* eq = strchr(spec, '=');
+  if (!eq || eq == spec || !eq[1]) return;
+  const size_t nlen = static_cast<size_t>(eq - spec);
+  const size_t plen = strlen(eq + 1);
+  if (nlen >= sizeof g_injects[0].name || plen >= sizeof g_injects[0].path) return;
+  InjectRule& r = g_injects[g_ninjects++];
+  memcpy(r.name, spec, nlen);
+  r.name[nlen] = '\0';
+  memcpy(r.path, eq + 1, plen + 1);
+}
 namespace {
 
 namespace d = idroid::darwin;
@@ -257,9 +278,60 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  char** envp = static_cast<char**>(calloc(nenv + 2, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+
+  // Apply per-process --inject NAME=/guest/path.dylib rules into DYLD_INSERT_LIBRARIES.
+  if (g_ninjects > 0) {
+    const char* slash = strrchr(path_buf, '/');
+    const char* base = slash ? slash + 1 : path_buf;
+    char joined[2048];
+    size_t jlen = 0;
+    joined[0] = '\0';
+    int existing_idx = -1;
+    static constexpr const char kDyldInsert[] = "DYLD_INSERT_LIBRARIES=";
+    static constexpr size_t kDyldInsertLen = sizeof(kDyldInsert) - 1;
+    for (int i = 0; i < nenv; ++i) {
+      if (strncmp(envp[i], kDyldInsert, kDyldInsertLen) == 0) {
+        existing_idx = i;
+        const char* cur = envp[i] + kDyldInsertLen;
+        size_t clen = strlen(cur);
+        if (clen > 0 && clen < sizeof joined - 1) {
+          memcpy(joined, cur, clen + 1);
+          jlen = clen;
+        }
+        break;
+      }
+    }
+    bool added = false;
+    for (int i = 0; i < g_ninjects; ++i) {
+      const InjectRule& r = g_injects[i];
+      if (strcmp(r.name, "*") != 0 && strcmp(r.name, base) != 0) continue;
+      char hpath[path::kMax];
+      if (path::resolve(r.path, true, hpath) != 0 || access(hpath, R_OK) != 0) continue;
+      if (strstr(joined, r.path) != nullptr) continue;
+      const size_t plen = strlen(r.path);
+      const size_t need = (jlen > 0 ? 1 : 0) + plen;
+      if (jlen + need >= sizeof joined) continue;
+      if (jlen > 0) joined[jlen++] = ':';
+      memcpy(joined + jlen, r.path, plen + 1);
+      jlen += plen;
+      added = true;
+    }
+    if (added) {
+      char entry[sizeof joined + kDyldInsertLen];
+      snprintf(entry, sizeof entry, "%s%s", kDyldInsert, joined);
+      if (existing_idx >= 0) {
+        free(envp[existing_idx]);
+        envp[existing_idx] = strdup(entry);
+      } else {
+        envp[nenv++] = strdup(entry);
+        envp[nenv] = nullptr;
+      }
+      ILOG(kLoad, "inject %s -> %s", base, joined);
+    }
+  }
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);

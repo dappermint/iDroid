@@ -859,9 +859,11 @@ void* camera_main(void* arg) {
           memcpy(&magic, cmd_in, 4);
           memcpy(&cmd, cmd_in + 4, 4);
           if (magic == kCamCtrlMagic) {
-            memcpy(last_cmd, cmd_in, 16);
-            has_active_cmd = (cmd != 0);
-            if (!has_active_cmd || cmd == 2) pending_frame.clear();
+            if (cmd != 3) {  // cmd 3 = torch control: forward without altering stream state
+              memcpy(last_cmd, cmd_in, 16);
+              has_active_cmd = (cmd != 0);
+              if (!has_active_cmd || cmd == 2) pending_frame.clear();
+            }
             if (client >= 0) to_client.insert(to_client.end(), cmd_in, cmd_in + 16);
           } else {
             logf("ikernel: camera link: bad control magic %#x", magic);

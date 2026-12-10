@@ -50,6 +50,7 @@ final class CameraLink {
     private static final int CMD_STOP = 0;
     private static final int CMD_START = 1;
     private static final int CMD_SWITCH = 2;
+    private static final int CMD_TORCH = 3;
     private static final int CAMERA_BACK = 0;
     private static final int CAMERA_FRONT = 1;
     private static final int DEFAULT_WIDTH = 1280;
@@ -82,6 +83,8 @@ final class CameraLink {
     private int activeHeight;
     private int openGeneration;
     private boolean warnedNoPermission;
+    private int desiredTorchLevel;
+    private CaptureRequest.Builder activeReqBuilder;
 
     // Double-buffered latest-frame handoff from camHandler -> txThread (zero per-frame allocs).
     private final Object frameLock = new Object();
@@ -201,6 +204,7 @@ final class CameraLink {
                     final int finalCam = camId == CAMERA_FRONT ? CAMERA_FRONT : CAMERA_BACK;
                     final int finalW = reqW;
                     final int finalH = reqH;
+                    final int finalDims = dims;
                     Handler h = camHandler;
                     if (h != null) {
                         h.post(() -> {
@@ -208,6 +212,8 @@ final class CameraLink {
                                 closeCameraOnHandler(true);
                             } else if (finalOp == CMD_START || finalOp == CMD_SWITCH) {
                                 openCameraOnHandler(finalCam, finalW, finalH);
+                            } else if (finalOp == CMD_TORCH) {
+                                applyTorchOnHandler(finalDims);
                             }
                         });
                     }
@@ -289,6 +295,7 @@ final class CameraLink {
             try { captureSession.close(); } catch (Exception ignored) { }
             captureSession = null;
         }
+        activeReqBuilder = null;
         if (cameraDevice != null) {
             try { cameraDevice.close(); } catch (Exception ignored) { }
             cameraDevice = null;
@@ -389,6 +396,10 @@ final class CameraLink {
             if (afMode != null) req.set(CaptureRequest.CONTROL_AF_MODE, afMode);
             if (aeOn) req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             if (fpsRange != null) req.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+            if (activeCameraId == CAMERA_BACK && desiredTorchLevel > 0) {
+                req.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+            }
+            activeReqBuilder = req;
 
             CameraCaptureSession.StateCallback cb = new CameraCaptureSession.StateCallback() {
                 @Override
@@ -561,6 +572,42 @@ final class CameraLink {
             }
         }
         return true;
+    }
+
+    private void applyTorchOnHandler(int levelMilli) {
+        desiredTorchLevel = Math.max(0, Math.min(1000, levelMilli));
+        boolean on = desiredTorchLevel > 0;
+        if (captureSession != null && activeReqBuilder != null && activeCameraId == CAMERA_BACK) {
+            try {
+                activeReqBuilder.set(CaptureRequest.FLASH_MODE,
+                        on ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+                captureSession.setRepeatingRequest(activeReqBuilder.build(), null, camHandler);
+                return;
+            } catch (CameraAccessException | IllegalStateException e) {
+                Log.w(TAG, "cannot update live torch mode", e);
+            }
+        }
+        CameraManager cm = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+        if (cm == null) return;
+        String backId = findCameraId(cm, CameraCharacteristics.LENS_FACING_BACK);
+        if (backId == null) return;
+        try {
+            CameraCharacteristics chars = cm.getCameraCharacteristics(backId);
+            Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            if (hasFlash == null || !hasFlash) return;
+            if (on && Build.VERSION.SDK_INT >= 33) {
+                Integer maxLevel = chars.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL);
+                if (maxLevel != null && maxLevel > 1) {
+                    int strength = Math.max(1, Math.min(maxLevel,
+                            (int) Math.round(desiredTorchLevel * maxLevel / 1000.0)));
+                    cm.turnOnTorchWithStrengthLevel(backId, strength);
+                    return;
+                }
+            }
+            cm.setTorchMode(backId, on);
+        } catch (CameraAccessException | IllegalArgumentException e) {
+            Log.w(TAG, "cannot set torch mode=" + on, e);
+        }
     }
 
     private static Integer chooseAfMode(CameraCharacteristics chars) {

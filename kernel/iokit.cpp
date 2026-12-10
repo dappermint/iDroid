@@ -604,6 +604,36 @@ void add_network_stack() {
   g_nodes.push_back(std::move(n));
 }
 
+void add_camera_service() {
+  char isp_path[path::kMax];
+  if (path::resolve("/System/Library/MediaCapture/ISP.mediacapture", true, isp_path) != 0 ||
+      access(isp_path, R_OK) != 0)
+    return;
+  int platform = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleCamera" || g_nodes[i].name == "AppleCamera") return;
+    if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (platform < 0) return;
+  Node n;
+  n.name = "AppleCamera";
+  n.cls = "AppleCamera";
+  n.chain = {"AppleCamera", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", make_str("AppleCamera")},
+      {"IOProviderClass", make_str("AppleARMPE")},
+      {"IOMatchCategory", make_str("AppleCamera")},
+  };
+  n.parent = platform;
+  g_nodes[platform].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded) return;
   g_loaded = true;
@@ -631,6 +661,7 @@ void load() {
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
+  add_camera_service();
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 

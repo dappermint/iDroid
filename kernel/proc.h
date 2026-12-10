@@ -71,6 +71,9 @@ extern int g_nguest_env;
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
+// --inject NAME=/guest/path.dylib: adds the dylib to DYLD_INSERT_LIBRARIES whenever a guest
+// program whose executable basename equals NAME (or "*") is executed and the dylib exists.
+void add_inject(const char* spec);
 // The persona a process runs in (kNoPersona: none, or no such process).
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 uint32_t persona_of_pid(int32_t pid);
