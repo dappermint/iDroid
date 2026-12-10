@@ -150,4 +150,14 @@ int audio_in_open(bool cloexec);
 inline constexpr char kCameraDevice[] = "/dev/idroid-camera";
 int camera_open(bool cloexec, bool nonblock = false);
 
+// Opens the GPS channel (kGpsDevice in devfs): stream descriptor receiving 72-byte 'IDGP'
+// location fix records from Android LocationLink. Listening on g_port + 6 only while open.
+inline constexpr char kGpsDevice[] = "/dev/idroid-gps";
+int gps_open(bool cloexec, bool nonblock = false);
+
+// Opens the brightness control channel (kBrightnessDevice in devfs): guest writes a 4-byte
+// normalized float [0.0..1.0] (or 8-byte 'IDBR' + milli) to adjust the Android display brightness.
+inline constexpr char kBrightnessDevice[] = "/dev/idroid-brightness";
+int brightness_open(bool cloexec);
+
 }  // namespace idroid::hostlink

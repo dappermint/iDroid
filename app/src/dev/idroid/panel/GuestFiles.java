@@ -34,6 +34,7 @@ final class GuestFiles {
         copy(c, "assets/audio/iDroidAudio.driver/", new File(root, "Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"), root);
         boolean hasCamera = copy(c, "assets/camera/iDroidCamera.appex/", new File(root, "Library/SystemExtensions/iDroidCamera.appex"), root) > 0;
         copy(c, "assets/camera/MediaCapture/", new File(root, "System/Library/MediaCapture"), root);
+        copy(c, "assets/shims/", new File(root, "usr/lib/idroid"), root);
         boolean hasDaemons = copy(c, "assets/daemons/", new File(root, "usr/libexec"), root) > 0;
         if (hasDaemons || hasCamera) daemonJobs(c, root, hasDaemons, hasCamera);
         shallowFramebuffer(root);
@@ -96,16 +97,21 @@ final class GuestFiles {
     }
 
     // fwprep owns the job cache, which a firmware install replaces.
+    private static final String LAUNCHD_PRUNE_VERSION = "p1-2-v6\n";
+
     private static void daemonJobs(Context c, File root, boolean wantDaemons, boolean wantCamera) {
         File cache = new File(root, "System/Library/xpc/launchd.plist");
+        File stamp = new File(root, "System/Library/xpc/.launchd.pruned");
         try {
             // A binary plist keeps its strings as they are: each label is in it once its job is.
             String jobs = new String(readAll(cache), java.nio.charset.StandardCharsets.ISO_8859_1);
+            boolean needPrune = !stamp.exists()
+                    || !LAUNCHD_PRUNE_VERSION.equals(new String(readAll(stamp), java.nio.charset.StandardCharsets.ISO_8859_1));
             boolean needInstaller = wantDaemons && !jobs.contains("dev.idroid.installd");
             boolean needDns = wantDaemons
                     && (jobs.contains("dev.idroid.dns") != new File(root, "usr/libexec/idroid-dns").exists());
             boolean needCamera = wantCamera && !jobs.contains("dev.idroid.camera");
-            if (!needInstaller && !needDns && !needCamera) return;
+            if (!needPrune && !needInstaller && !needDns && !needCamera) return;
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");

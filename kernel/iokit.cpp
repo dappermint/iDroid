@@ -495,18 +495,21 @@ Value make_num(uint64_t n, uint32_t bits = 64) {
   return v;
 }
 
-// Motion sensor HID services (accelerometer & gyroscope) backed by Android SensorManager.
+// Motion & orientation sensor HID services backed by Android SensorManager.
 constexpr uint32_t kUsagePageAppleVendor = 0xFF00;
+constexpr uint32_t kUsagePageSensor = 0x0020;
 constexpr uint32_t kUsageAccel = 0x0003;
 constexpr uint32_t kUsageGyro = 0x0009;
+constexpr uint32_t kUsageDeviceOrientation = 0x008A;
 
 void add_motion_services() {
   int platform = -1;
   uint64_t top = 0;
-  bool has_accel = false, has_gyro = false;
+  bool has_accel = false, has_gyro = false, has_orient = false;
   for (size_t i = 0; i < g_nodes.size(); ++i) {
     if (g_nodes[i].name == "accelerometer") has_accel = true;
     if (g_nodes[i].name == "gyroscope") has_gyro = true;
+    if (g_nodes[i].name == "orientation") has_orient = true;
     if (platform < 0 && g_nodes[i].cls == "AppleARMPE") platform = static_cast<int>(i);
     if (g_nodes[i].id > top) top = g_nodes[i].id;
   }
@@ -553,14 +556,21 @@ void add_motion_services() {
   };
   if (!has_accel) {
     make_sensor("accelerometer", "Accelerometer", kUsagePageAppleVendor, kUsageAccel,
-                {make_pair(kUsagePageAppleVendor, kUsageAccel), make_pair(0x0020, 0x0073),
-                 make_pair(kUsagePageAppleVendor, 0x0008)},
+                {make_pair(kUsagePageAppleVendor, kUsageAccel), make_pair(kUsagePageSensor, 0x0073),
+                 make_pair(kUsagePageAppleVendor, 0x0008),
+                 make_pair(kUsagePageSensor, kUsageDeviceOrientation)},
                 (1ull << 13) | (1ull << 10));
   }
   if (!has_gyro) {
     make_sensor("gyroscope", "Gyroscope", kUsagePageAppleVendor, kUsageGyro,
-                {make_pair(kUsagePageAppleVendor, kUsageGyro), make_pair(0x0020, 0x0076)},
+                {make_pair(kUsagePageAppleVendor, kUsageGyro), make_pair(kUsagePageSensor, 0x0076)},
                 1ull << 20);
+  }
+  if (!has_orient) {
+    make_sensor("orientation", "Device Orientation", kUsagePageSensor, kUsageDeviceOrientation,
+                {make_pair(kUsagePageSensor, kUsageDeviceOrientation),
+                 make_pair(kUsagePageAppleVendor, 0x0008)},
+                1ull << 10);
   }
 }
 
@@ -1585,22 +1595,25 @@ void motion_from_host(const hostlink::SensorSample& s) {
     q.e.sequence = accel ? ++g_accel_seq : ++g_gyro_seq;
     hid_enqueue(*d, &q, sizeof q);
   } else if (s.kind == hostlink::SensorSample::kOrientation) {
-    HidService* d = hid_service_for(kUsagePageAppleVendor, kUsageAccel);
-    if (!d || !d->queue) return;
-    struct {
-      HidEventHeader h;
-      HidOrientationEventData e;
-    } __attribute__((packed)) q{};
-    q.h.timestamp = mach_time_of(s.time_ns);
-    q.h.sender = g_nodes[d->node].id;
-    q.h.options = kHidOptAbsolute;
-    q.h.event_count = 1;
-    q.e.size = sizeof q.e;
-    q.e.type = kEventTypeOrientation;
-    q.e.options = kHidOptAbsolute;
-    q.e.v0 = static_cast<int32_t>(s.value);
-    q.e.orientation_type = 1;  // device orientation usage
-    hid_enqueue(*d, &q, sizeof q);
+    auto emit_orient = [&](HidService* d) {
+      if (!d || !d->queue) return;
+      struct {
+        HidEventHeader h;
+        HidOrientationEventData e;
+      } __attribute__((packed)) q{};
+      q.h.timestamp = mach_time_of(s.time_ns);
+      q.h.sender = g_nodes[d->node].id;
+      q.h.options = kHidOptAbsolute;
+      q.h.event_count = 1;
+      q.e.size = sizeof q.e;
+      q.e.type = kEventTypeOrientation;
+      q.e.options = kHidOptAbsolute;
+      q.e.v0 = static_cast<int32_t>(s.value);
+      q.e.orientation_type = 1;  // device orientation usage
+      hid_enqueue(*d, &q, sizeof q);
+    };
+    emit_orient(hid_service_for(kUsagePageSensor, kUsageDeviceOrientation));
+    emit_orient(hid_service_for(kUsagePageAppleVendor, kUsageAccel));
   }
 }
 

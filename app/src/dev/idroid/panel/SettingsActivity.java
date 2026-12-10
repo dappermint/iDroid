@@ -51,7 +51,7 @@ public final class SettingsActivity extends Activity {
     private LinearLayout body;
     private ScrollView scroll;
     private TextView updateDetail, logsDetail;
-    private TextView cameraPermDetail, micPermDetail, notifPermDetail;
+    private TextView cameraPermDetail, micPermDetail, locationPermDetail, notifPermDetail;
     private boolean checking, collecting;
 
     @Override
@@ -144,7 +144,7 @@ public final class SettingsActivity extends Activity {
     private void render() {
         body.removeAllViews();
         updateDetail = logsDetail = null;
-        cameraPermDetail = micPermDetail = notifPermDetail = null;
+        cameraPermDetail = micPermDetail = locationPermDetail = notifPermDetail = null;
         switch (page) {
             case MAIN: main(); break;
             case ABOUT: about(); break;
@@ -165,6 +165,8 @@ public final class SettingsActivity extends Activity {
                 v -> handlePermissionTap(Manifest.permission.CAMERA));
         micPermDetail = row(g, getString(R.string.settings_perm_mic), "",
                 v -> handlePermissionTap(Manifest.permission.RECORD_AUDIO));
+        locationPermDetail = row(g, getString(R.string.settings_perm_location), "",
+                v -> handlePermissionTap(Manifest.permission.ACCESS_FINE_LOCATION));
         if (Build.VERSION.SDK_INT >= 33) {
             notifPermDetail = row(g, getString(R.string.settings_perm_notifications), "",
                     v -> handlePermissionTap(Manifest.permission.POST_NOTIFICATIONS));
@@ -182,6 +184,7 @@ public final class SettingsActivity extends Activity {
     private void refreshPermissions() {
         updatePermissionRow(cameraPermDetail, Manifest.permission.CAMERA);
         updatePermissionRow(micPermDetail, Manifest.permission.RECORD_AUDIO);
+        updatePermissionRow(locationPermDetail, Manifest.permission.ACCESS_FINE_LOCATION);
         if (Build.VERSION.SDK_INT >= 33) {
             updatePermissionRow(notifPermDetail, Manifest.permission.POST_NOTIFICATIONS);
         }

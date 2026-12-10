@@ -130,6 +130,7 @@
     <string name="settings_permissions">Permissions</string>
     <string name="settings_perm_camera">Camera</string>
     <string name="settings_perm_mic">Microphone</string>
+    <string name="settings_perm_location">Location</string>
     <string name="settings_perm_notifications">Notifications</string>
     <string name="settings_perm_allowed">Allowed</string>
     <string name="settings_perm_denied">Not allowed · tap to grant</string>

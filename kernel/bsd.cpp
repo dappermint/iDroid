@@ -160,6 +160,10 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, hostlink::kAudioInDevice)) return host(hostlink::audio_in_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, hostlink::kCameraDevice))
     return host(hostlink::camera_open(lflags & O_CLOEXEC, (lflags & O_NONBLOCK) != 0));
+  if (!strcmp(host_path, hostlink::kGpsDevice))
+    return host(hostlink::gps_open(lflags & O_CLOEXEC, (lflags & O_NONBLOCK) != 0));
+  if (!strcmp(host_path, hostlink::kBrightnessDevice))
+    return host(hostlink::brightness_open(lflags & O_CLOEXEC));
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
   if (fd >= 0 && creating) d::set_owner(host_path, fd, proc::cred().euid, proc::cred().egid, true, true);

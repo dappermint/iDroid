@@ -34,6 +34,7 @@ public final class MainActivity extends Activity {
     private AudioLink sound;
     private HardwareLink hardware;
     private CameraLink camera;
+    private LocationLink location;
     private PanelView panel;
     private HomeReady homeReady;
     private boolean promptedOnLaunch;
@@ -75,6 +76,7 @@ public final class MainActivity extends Activity {
         List<String> candidates = new ArrayList<>();
         candidates.add(Manifest.permission.CAMERA);
         candidates.add(Manifest.permission.RECORD_AUDIO);
+        candidates.add(Manifest.permission.ACCESS_FINE_LOCATION);
         if (Build.VERSION.SDK_INT >= 33) candidates.add(Manifest.permission.POST_NOTIFICATIONS);
         for (String perm : candidates) {
             if (checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
@@ -108,6 +110,7 @@ public final class MainActivity extends Activity {
         if (requestCode == REQ_PERMISSIONS || requestCode == REQ_CAMERA_ON_USE) {
             if (camera != null) camera.onPermissionChanged();
             if (sound != null) sound.onPermissionChanged();
+            if (location != null) location.onPermissionChanged();
         }
     }
 
@@ -116,6 +119,7 @@ public final class MainActivity extends Activity {
         super.onResume();
         if (camera != null) camera.onPermissionChanged();
         if (sound != null) sound.onPermissionChanged();
+        if (location != null) location.onPermissionChanged();
     }
 
     @Override
@@ -224,15 +228,24 @@ public final class MainActivity extends Activity {
         sound = new AudioLink(this);
         sound.start();
         hardware = new HardwareLink(this);
+        hardware.setBrightnessListener(level -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.screenBrightness = level;
+            getWindow().setAttributes(lp);
+        }));
         hardware.start();
         camera = new CameraLink(this);
         camera.setOnPermissionNeeded(this::requestCameraPermissionOnUse);
         camera.start();
+        location = new LocationLink(this);
+        location.start();
         requestUnaskedPermissions();
     }
 
     @Override
     protected void onStop() {
+        if (location != null) location.stop();
         if (camera != null) camera.stop();
         if (hardware != null) hardware.stop();
         if (sound != null) sound.stop();

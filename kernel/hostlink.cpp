@@ -623,6 +623,10 @@ struct SharedHardware {
   // Lock-free single-producer / multi-consumer sensor ring; futex-woken on push.
   std::atomic<uint32_t> sensor_write_idx;
   SensorRingSlot ring[kSensorRingSize];
+
+  // Guest-requested screen brightness (0..1000 milli-units); bumped whenever guest writes /dev/idroid-brightness.
+  std::atomic<uint32_t> brightness_seq;
+  std::atomic<uint32_t> brightness_milli;
 };
 
 std::atomic<SharedHardware*> g_hw_shm{nullptr};
@@ -680,14 +684,34 @@ void hw_publish_sensor(const SensorSample& sample) {
   shm::futex_wake_all(&hw->sensor_write_idx);
 }
 
+constexpr uint32_t kBrightnessMagic = 0x52424449;  // 'IDBR'
+
 void* hw_client_main(void* arg) {
   const int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   uint8_t pkt[20];
   size_t have = 0;
   uint64_t at = 0;
+  SharedHardware* hw = hw_shm();
+  uint32_t sent_brightness_seq = hw ? hw->brightness_seq.load(std::memory_order_acquire) : 0;
   while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
+    if (hw) {
+      uint32_t cur_seq = hw->brightness_seq.load(std::memory_order_acquire);
+      if (cur_seq != sent_brightness_seq) {
+        sent_brightness_seq = cur_seq;
+        uint32_t msg[2] = {kBrightnessMagic, hw->brightness_milli.load(std::memory_order_relaxed)};
+        (void)send(fd, msg, sizeof msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+      }
+    }
+    pollfd pfd = {fd, POLLIN, 0};
+    int pr = poll(&pfd, 1, 100);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) continue;
+    if (pfd.revents & (POLLHUP | POLLERR)) break;
+    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, MSG_DONTWAIT);
+    if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
     if (r <= 0) break;
     have += static_cast<size_t>(r);
     if (have < sizeof pkt) continue;
@@ -940,6 +964,129 @@ void* camera_main(void* arg) {
   return nullptr;
 }
 
+// ---- GPS location bridge (/dev/idroid-gps, g_port + 6) ----
+
+constexpr uint32_t kGpsMagic = 0x50474449;  // 'IDGP'
+constexpr size_t kGpsPacketSize = 72;
+
+void* gps_main(void* arg) {
+  const int guest = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  const bool is_unix = use_unix_hostlink();
+  int ls = -1;
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    ls = listen_host_channel("gps", 6, true);
+    if (ls >= 0) break;
+    struct timespec ts = {0, 20 * 1000 * 1000};
+    nanosleep(&ts, nullptr);
+  }
+  if (ls < 0) {
+    close(guest);
+    return nullptr;
+  }
+
+  int client = -1;
+  uint8_t rx[kGpsPacketSize];
+  size_t rx_have = 0;
+  auto drop_client = [&]() {
+    if (client >= 0) {
+      close(client);
+      client = -1;
+    }
+    rx_have = 0;
+  };
+
+  while (true) {
+    pollfd fds[3] = {
+        {guest, POLLIN, 0},
+        {ls, POLLIN, 0},
+        {client, client >= 0 ? static_cast<short>(POLLIN) : static_cast<short>(0), 0},
+    };
+    if (poll(fds, 3, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (fds[0].revents & (POLLHUP | POLLERR)) break;
+    if (fds[0].revents & POLLIN) {
+      uint8_t tmp[64];
+      ssize_t r = recv(guest, tmp, sizeof tmp, MSG_DONTWAIT);
+      if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+    }
+    if (fds[1].revents & POLLIN) {
+      int fd = accept_host_channel(ls, is_unix, true);
+      if (fd >= 0) {
+        drop_client();
+        client = fd;
+      }
+    }
+    if (client >= 0 && (fds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
+      ssize_t r = recv(client, rx + rx_have, kGpsPacketSize - rx_have, MSG_DONTWAIT);
+      if (r == 0) {
+        drop_client();
+      } else if (r < 0) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) drop_client();
+      } else {
+        rx_have += static_cast<size_t>(r);
+        if (rx_have == kGpsPacketSize) {
+          rx_have = 0;
+          uint32_t magic = 0;
+          memcpy(&magic, rx, 4);
+          if (magic == kGpsMagic) {
+            ssize_t w = send(guest, rx, kGpsPacketSize, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) break;
+          } else {
+            drop_client();
+          }
+        }
+      }
+    }
+  }
+  drop_client();
+  close(ls);
+  close(guest);
+  return nullptr;
+}
+
+// ---- brightness control (/dev/idroid-brightness -> SharedHardware -> HardwareLink) ----
+
+void* brightness_main(void* arg) {
+  const int guest = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  SharedHardware* hw = hw_shm();
+  uint8_t buf[16];
+  while (true) {
+    ssize_t r = recv(guest, buf, sizeof buf, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    if (!hw) continue;
+    uint32_t milli = 500;
+    if (r >= 8) {
+      uint32_t magic = 0;
+      memcpy(&magic, buf, 4);
+      if (magic == kBrightnessMagic) {
+        memcpy(&milli, buf + 4, 4);
+      } else {
+        float f = 0.5f;
+        memcpy(&f, buf, 4);
+        if (f < 0.01f) f = 0.01f;
+        if (f > 1.0f) f = 1.0f;
+        milli = static_cast<uint32_t>(f * 1000.0f + 0.5f);
+      }
+    } else if (r >= 4) {
+      float f = 0.5f;
+      memcpy(&f, buf, 4);
+      if (f < 0.01f) f = 0.01f;
+      if (f > 1.0f) f = 1.0f;
+      milli = static_cast<uint32_t>(f * 1000.0f + 0.5f);
+    } else {
+      continue;
+    }
+    if (milli > 1000) milli = 1000;
+    hw->brightness_milli.store(milli, std::memory_order_relaxed);
+    hw->brightness_seq.fetch_add(1, std::memory_order_release);
+  }
+  close(guest);
+  return nullptr;
+}
+
 }  // namespace
 
 int audio_open(bool cloexec) {
@@ -993,6 +1140,46 @@ int camera_open(bool cloexec, bool nonblock) {
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   int e = create_host_thread(&t, &attr, camera_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
+}
+
+int gps_open(bool cloexec, bool nonblock) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  if (nonblock) fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, gps_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
+  pthread_attr_destroy(&attr);
+  if (e != 0) {
+    close(pair[0]);
+    close(pair[1]);
+    errno = e;
+    return -1;
+  }
+  return pair[1];
+}
+
+int brightness_open(bool cloexec) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+  fcntl(pair[1], F_SETFL, fcntl(pair[1], F_GETFL) | O_NONBLOCK);
+  if (!cloexec) fcntl(pair[1], F_SETFD, 0);
+  pthread_t t;
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  int e = create_host_thread(&t, &attr, brightness_main, reinterpret_cast<void*>(static_cast<intptr_t>(pair[0])));
   pthread_attr_destroy(&attr);
   if (e != 0) {
     close(pair[0]);

@@ -54,7 +54,21 @@ final class Kernel {
         cmd.add(new File(home, "root").getPath());
         cmd.add("--battery-socket");
         cmd.add(BatteryLink.socketPath(c).getPath());
-        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, an 8-bit framebuffer
+        GuestFiles.install(c, new File(home, "root"));  // the speaker's driver, the app installer, shims, an 8-bit framebuffer
+        for (String rule : new String[] {
+                "Camera=/usr/lib/idroid/libidroid-camera-app.dylib",
+                "locationd=/usr/lib/idroid/libidroid-locationd.dylib",
+                "backboardd=/usr/lib/idroid/libidroid-brightness.dylib",
+                "SpringBoard=/usr/lib/idroid/libidroid-brightness.dylib",
+                "mobileactivationd=/usr/lib/idroid/libidroid-activation.dylib",
+                "akd=/usr/lib/idroid/libidroid-akd.dylib",
+                "appstored=/usr/lib/idroid/libidroid-appstored.dylib",
+                "CollectionsPoster=/usr/lib/idroid/libidroid-wallpaper.dylib",
+                "MercuryPosterExtension=/usr/lib/idroid/libidroid-wallpaper.dylib",
+        }) {
+            cmd.add("--inject");
+            cmd.add(rule);
+        }
         cmd.addAll(Gpu.start(c, home));  // hardware rendering, where the GPU's host starts
         cmd.addAll(lines(new File(home, "ikernel.args")));
         java.util.List<String> program = lines(new File(home, "ikernel.run"));

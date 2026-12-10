@@ -2,19 +2,15 @@
 
 package dev.idroid.panel;
 
-import android.content.BroadcastReceiver;
 import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
-import android.os.BatteryManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -23,15 +19,16 @@ import java.util.concurrent.ArrayBlockingQueue;
 
 /**
  * The client end of ikernel's hardware bridge (kernel/hostlink.h, PanelLink.PORT + 4):
- * streams real Android battery state (ACTION_BATTERY_CHANGED) and motion sensors
- * (SensorManager accelerometer & gyroscope) to ikernel so IOPMPowerSource and
- * IOHIDEventService reflect live hardware values.
+ * - Streams Android SensorManager accelerometer, gyroscope and device orientation events
+ *   to ikernel's IOHIDEventService queues.
+ * - Receives 8-byte 'IDBR' brightness updates from guest BrightnessSystemClient to adjust
+ *   the Android display window brightness.
  */
 final class HardwareLink implements SensorEventListener {
     static final int PORT = PanelLink.PORT + 4;
     static final String SOCKET_SUFFIX = "hw";
-    private static final int BATTERY_MAGIC = 0x54424449;  // 'IDBT'
-    private static final int SENSOR_MAGIC = 0x4E534449;   // 'IDSN'
+    private static final int SENSOR_MAGIC = 0x4E534449;      // 'IDSN'
+    private static final int BRIGHTNESS_MAGIC = 0x52424449;  // 'IDBR'
     private static final int SENSOR_ACCEL = 1;
     private static final int SENSOR_GYRO = 2;
     private static final int SENSOR_ORIENTATION = 3;
@@ -39,17 +36,19 @@ final class HardwareLink implements SensorEventListener {
     private static final float RAD_TO_DEG = (float) (180.0 / Math.PI);
     private static final long MIN_SENSOR_INTERVAL_NS = 30_000_000L;  // ~33 Hz cap per sensor
 
+    interface BrightnessListener {
+        void onBrightness(float normalizedLevel);
+    }
+
     private final Context context;
     private final ArrayBlockingQueue<byte[]> outgoing = new ArrayBlockingQueue<>(128);
     private volatile boolean running;
     private volatile HostSocket socket;
-    private volatile byte[] lastBatteryPacket;
+    private volatile BrightnessListener brightnessListener;
 
     private Thread writerThread;
     private HandlerThread sensorThread;
     private SensorManager sensorManager;
-    private BroadcastReceiver batteryReceiver;
-    private boolean receiverRegistered;
 
     private long lastAccelNs;
     private long lastGyroNs;
@@ -57,6 +56,10 @@ final class HardwareLink implements SensorEventListener {
 
     HardwareLink(Context context) {
         this.context = context.getApplicationContext();
+    }
+
+    void setBrightnessListener(BrightnessListener listener) {
+        this.brightnessListener = listener;
     }
 
     synchronized void start() {
@@ -67,7 +70,6 @@ final class HardwareLink implements SensorEventListener {
         lastGyroNs = 0;
         lastOrientation = 0;
 
-        registerBattery();
         registerSensors();
 
         writerThread = new Thread(this::writeLoop, "hw-link");
@@ -78,7 +80,6 @@ final class HardwareLink implements SensorEventListener {
         if (!running) return;
         running = false;
         unregisterSensors();
-        unregisterBattery();
         HostSocket s = socket;
         if (s != null) s.close();
         if (writerThread != null) {
@@ -86,34 +87,6 @@ final class HardwareLink implements SensorEventListener {
             writerThread = null;
         }
         outgoing.clear();
-    }
-
-    private void registerBattery() {
-        batteryReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context c, Intent intent) {
-                if (intent != null) handleBatteryIntent(intent);
-            }
-        };
-        IntentFilter filter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-        Intent sticky;
-        if (Build.VERSION.SDK_INT >= 33) {
-            sticky = context.registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-        } else {
-            sticky = context.registerReceiver(batteryReceiver, filter);
-        }
-        receiverRegistered = true;
-        if (sticky != null) handleBatteryIntent(sticky);
-    }
-
-    private void unregisterBattery() {
-        if (receiverRegistered && batteryReceiver != null) {
-            try {
-                context.unregisterReceiver(batteryReceiver);
-            } catch (IllegalArgumentException ignored) { }
-        }
-        receiverRegistered = false;
-        batteryReceiver = null;
     }
 
     private void registerSensors() {
@@ -139,40 +112,6 @@ final class HardwareLink implements SensorEventListener {
             sensorThread.quitSafely();
             sensorThread = null;
         }
-    }
-
-    private void handleBatteryIntent(Intent intent) {
-        int rawLevel = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-        int scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-        int level = (rawLevel >= 0 && scale > 0) ? Math.max(0, Math.min(100, (rawLevel * 100) / scale)) : 100;
-
-        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
-        int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
-        boolean present = intent.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true);
-        int voltage = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 4000);
-        if (voltage > 0 && voltage < 100) voltage *= 1000;  // guard V vs mV
-        int tempDeciC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 250);
-        int tempCentiC = tempDeciC * 10;
-
-        boolean isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING;
-        boolean externalConnected = plugged != 0;
-        boolean fullyCharged = status == BatteryManager.BATTERY_STATUS_FULL || (externalConnected && level >= 100);
-
-        int flags = (isCharging ? 1 : 0)
-                | (externalConnected ? 2 : 0)
-                | (fullyCharged ? 4 : 0)
-                | (present ? 8 : 0)
-                | ((plugged & 0xFFFF) << 16);
-
-        byte[] pkt = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(BATTERY_MAGIC)
-                .putInt(level)
-                .putInt(flags)
-                .putInt(voltage)
-                .putInt(tempCentiC)
-                .array();
-        lastBatteryPacket = pkt;
-        enqueue(pkt, true);
     }
 
     @Override
@@ -243,17 +182,35 @@ final class HardwareLink implements SensorEventListener {
         }
     }
 
+    private void readBackChannel(HostSocket s) {
+        byte[] msg = new byte[8];
+        try {
+            DataInputStream in = new DataInputStream(s.getInputStream());
+            while (running && socket == s) {
+                in.readFully(msg);
+                ByteBuffer b = ByteBuffer.wrap(msg).order(ByteOrder.LITTLE_ENDIAN);
+                int magic = b.getInt();
+                int milli = b.getInt();
+                if (magic == BRIGHTNESS_MAGIC && milli >= 0 && milli <= 1000) {
+                    BrightnessListener listener = brightnessListener;
+                    if (listener != null) listener.onBrightness(Math.max(0.01f, Math.min(1.0f, milli / 1000.0f)));
+                }
+            }
+        } catch (IOException ignored) {
+            // Peer closed or stopped.
+        }
+    }
+
     private void writeLoop() {
         while (running) {
+            Thread rxThread = null;
             try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
                 outgoing.clear();
                 socket = s;
+                rxThread = new Thread(() -> readBackChannel(s), "hw-link-rx");
+                rxThread.setDaemon(true);
+                rxThread.start();
                 OutputStream out = s.getOutputStream();
-                byte[] initBattery = lastBatteryPacket;
-                if (initBattery != null) {
-                    out.write(initBattery);
-                    out.flush();
-                }
                 while (running) {
                     byte[] pkt = outgoing.take();
                     out.write(pkt);
@@ -265,6 +222,7 @@ final class HardwareLink implements SensorEventListener {
                 // ikernel hardware link not up yet or restarted: retry.
             } finally {
                 socket = null;
+                if (rxThread != null) rxThread.interrupt();
             }
             try {
                 Thread.sleep(500);

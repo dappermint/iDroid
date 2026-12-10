@@ -15,7 +15,7 @@ import (
 // Bump whenever launchdDisabledLabels, launchdDisabledAppExtensions, or
 // launchdCoreKeepLabels changes so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v5\n"
+const launchdPruneVersion = "p1-2-v6\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -153,14 +153,12 @@ var launchdDisabledLabels = []string{
 	"com.apple.sociallayerd",
 	"com.apple.cmfsyncagent",
 
-	// iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
+	// iCloud / Push / TV / Books / GameCenter / Wallet / Finance.
 	"com.apple.cloudd",
 	"com.apple.apsd",
 	"com.apple.syncdefaultsd",
 	"com.apple.backupd",
-	"com.apple.appleaccountd",
 	"com.apple.appleidsetupd",
-	"com.apple.akd",
 	"com.apple.cdpd",
 	"com.apple.ind",
 	"com.apple.followupd",
@@ -168,8 +166,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.devicecheckd",
 	"com.apple.adid",
 	"com.apple.amsengagementd",
-	"com.apple.amsaccountsd",
-	"com.apple.appstored",
 	"com.apple.itunesstored",
 	"com.apple.bookassetd",
 	"com.apple.jetpackassetd",
@@ -182,8 +178,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
 
-	// Location / Routine / Find My / Maps Push / Health.
-	"com.apple.locationd",
+	// Routine / Find My / Maps Push / Health.
 	"com.apple.routined",
 	"com.apple.Maps.mapspushd",
 	"com.apple.findmy.findmylocated",
@@ -267,6 +262,11 @@ var launchdReenabledLabels = []string{
 	"com.apple.nanoregistrylaunchd",
 	"com.apple.dasd",
 	"com.apple.assistantd",
+	"com.apple.locationd",
+	"com.apple.akd",
+	"com.apple.appstored",
+	"com.apple.appleaccountd",
+	"com.apple.amsaccountsd",
 }
 
 // Non-default system wallpaper and StandBy (Ambient) Poster extensions removed from
@@ -543,6 +543,15 @@ func jobCmd(args []string) error {
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
+	}
+	stampPath := filepath.Join(*root, "System/Library/xpc/.launchd.pruned")
+	if b, err := os.ReadFile(stampPath); err != nil || string(b) != launchdPruneVersion {
+		if err := pruneLaunchdCache(*root); err != nil {
+			return err
+		}
+		if err := disableDaemons(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd")); err != nil {
+			return err
+		}
 	}
 	return ensureOwnJobs(*root)
 }

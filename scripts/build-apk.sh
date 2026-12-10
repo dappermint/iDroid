@@ -207,6 +207,11 @@ if [ -f build/guest-camera/iDroidCamera.appex/iDroidCamera ] || [ -f build/guest
 else
   echo "build-apk.sh: no build/guest-camera: iOS will have no camera extension"
 fi
+if [ -d build/guest-shims ] && ls build/guest-shims/*.dylib >/dev/null 2>&1; then
+  mkdir -p "$O/assets/shims"
+  cp build/guest-shims/*.dylib "$O/assets/shims/"
+  (cd "$O" && zip -q -r base.apk assets/shims)
+fi
 # GuestFiles installs the bundled daemons in /usr/libexec and registers their jobs.
 mkdir -p "$O/assets/daemons"
 for daemon in build/guest-installer/idroid-installd build/guest-dns/idroid-dns; do
