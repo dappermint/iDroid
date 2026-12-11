@@ -1,0 +1,17 @@
+NOSIGPIPE of a new socket: r=0 len=4 value=0
+set NOSIGPIPE 0: r=0 errno=0
+NOSIGPIPE after 0: r=0 len=4 value=0
+set NOSIGPIPE 1: r=0 errno=0
+NOSIGPIPE after 1: r=0 len=4 value=1
+set NOSIGPIPE 5: r=0 errno=0
+NOSIGPIPE after 5: r=0 len=4 value=1
+set NOSIGPIPE 0 again: r=0 errno=0
+NOSIGPIPE after 0 again: r=0 len=4 value=0
+TYPE of a datagram socket: r=0 len=4 value=2
+ERROR of a new socket: r=0 len=4 value=0
+set RCVTIMEO: r=0 errno=0
+RCVTIMEO: r=0 len=16 sec=1 usec=500000
+set RCVTIMEO, 4 bytes: r=-1 errno=22
+ERROR of a closed descriptor: r=-1 errno=9
+set NOSIGPIPE on a closed descriptor: r=-1 errno=9
+end: reached

@@ -1,0 +1,19 @@
+status in no set: kr=0 count=10 mps_pset=0
+insert into a: kr=0
+status in one set: kr=0 count=10 mps_pset=1
+insert into b: kr=0
+status in two sets: kr=0 count=10 mps_pset=1
+insert into b again: kr=11
+insert into a port: kr=17
+insert a set into a set: kr=17
+extract from b: kr=0
+extract from b again: kr=12
+status after extract: kr=0 count=10 mps_pset=1
+move to c: kr=0
+status after move: kr=0 count=10 mps_pset=1
+move to none: kr=0
+status after move to none: kr=0 count=10 mps_pset=0
+move to none again: kr=12
+destroy b: kr=0
+status after its set went: kr=0 count=10 mps_pset=0
+end: reached

@@ -191,14 +191,16 @@ int main(void) {
       ok = 0;
     }
     // Destroying t2 (PORT_DELETED path) and t4's receive right (DEAD_NAME path) must not
-    // deliver notifications to any recycled kept port or add a dead-name notification ref.
+    // deliver notifications to any recycled kept port. t4's name still gets the reference
+    // of the notification that was asked for, though its port is gone (tests/abi/deadname.c).
     mach_port_destruct(self, t2, -1, 0);
     mach_port_destruct(self, t4, 0, 0);
     mach_port_urefs_t t4_refs = 0;
-    if (mach_port_get_refs(self, t4, MACH_PORT_RIGHT_DEAD_NAME, &t4_refs) != KERN_SUCCESS || t4_refs != 1) {
+    if (mach_port_get_refs(self, t4, MACH_PORT_RIGHT_DEAD_NAME, &t4_refs) != KERN_SUCCESS || t4_refs != 2) {
       printf("  recycled t4 dead_refs=%u\n", t4_refs);
       ok = 0;
     }
+    mach_port_deallocate(self, t4);
     mach_port_deallocate(self, t4);
     for (int i = 0; i < nkept; ++i) {
       if (expect_empty(kept[i], 0) != 0) { ok = 0; break; }

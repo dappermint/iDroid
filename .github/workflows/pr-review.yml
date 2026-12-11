@@ -10,10 +10,11 @@
 # the label off (the next sweep picks it up) or run this workflow by hand with the number.
 #
 # pull_request_target does not work in this repository, so sweeps find the pull requests
-# that need a review. A pull request's APK run starts one, when it is requested (the review
-# need not wait for the build) and again when it completes; the hourly sweep
-# (GitHub may run it later than that) is for those without an APK run: only documentation
-# or the site changed, or a fork's run still waits for approval. A sweep runs the default
+# that need a review. A pull request's APK run starts one when it is requested (the review
+# need not wait for the build); the hourly sweep (GitHub may run it later than that) is for
+# what that misses: a pull request without an APK run (only documentation or the site
+# changed, or a fork's run still waits for approval), one whose title, description or target
+# changed, one left over by a sweep that reached its cap. A sweep runs the default
 # branch's code with the secrets, so nothing here checks out or runs a pull request's code:
 # its commits are only fetched and read.
 #
@@ -25,7 +26,7 @@ name: PR Review
 on:
   workflow_run:
     workflows: [APK]
-    types: [requested, completed]
+    types: [requested]
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
@@ -36,6 +37,17 @@ on:
         type: string
 
 permissions: {}
+
+# Sweeps all look at every open pull request, so one running and one waiting are enough: a
+# newer one takes the waiting one's place (GitHub cancels it), which loses nothing. A run by
+# hand for one pull request waits in a group of its own, and so does a run that APK's push
+# or tag started: it only skips below, and must not take a waiting sweep's place.
+concurrency:
+  group: >-
+    pr-review-run-${{ inputs.pr_number
+    || (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request' && github.run_id)
+    || 'sweep' }}
+  cancel-in-progress: false
 
 jobs:
   discover:

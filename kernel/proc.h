@@ -74,8 +74,13 @@ extern const char* g_panel_env;
 // --inject NAME=/guest/path.dylib: adds the dylib to DYLD_INSERT_LIBRARIES whenever a guest
 // program whose executable basename equals NAME (or "*") is executed and the dylib exists.
 void add_inject(const char* spec);
-// The persona a process runs in (kNoPersona: none, or no such process).
+// The persona a process runs in (kNoPersona: none, or no such process): the one it was
+// spawned into, or its parent's. A process no spawn put into one is in none on the phone's
+// root, as this kernel has always answered there, and in the system persona on any other
+// (the watch's): its containermanagerd refuses a client that is in no persona. The one answer
+// for every caller, persona(2) and the task's bank voucher alike.
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
+inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();

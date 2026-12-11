@@ -1,0 +1,38 @@
+bit 0 alone: 4 bytes
+bit 1 alone: 4 bytes
+bit 2 alone: 8 bytes
+bit 3 alone: 8 bytes
+bit 4 alone: 8 bytes
+bit 5 alone: 8 bytes
+bit 6 alone: 8 bytes
+bit 7 alone: 4 bytes
+bit 8 alone: 4 bytes
+bit 9 alone: 4 bytes
+bit 10 alone: 4 bytes
+bit 11 alone: 4 bytes
+bit 12 alone: a name: reference of 8 bytes, its string right after 1, padded to 1
+bit 13 alone: a name: reference of 8 bytes, its string right after 1, padded to 1
+bit 14 alone: 4 bytes
+bit 15 alone: a name: reference of 8 bytes, its string right after 1, padded to 1
+bit 16 alone: 8 bytes
+bit 17 alone: 32 bytes
+bit 18 alone: 16 bytes
+bit 19 alone: 4 bytes
+bit 20 alone: a name: reference of 8 bytes, its string right after 1, padded to 1
+bit 21 alone: 4 bytes
+bit 22 alone: 4 bytes
+bit 23 alone: 8 bytes
+bit 24 alone: errno=22
+bit 25 alone: errno=22
+bit 26 alone: errno=22
+bit 27 alone: errno=22
+bit 28 alone: 8 bytes
+bit 29 alone: 8 bytes
+bit 30 alone: 40 bytes
+packed before bit 12:  0 1 2 3 4 5 6 7 8 9 10 11 23; not told: none
+packed before bit 13:  0 1 2 3 4 5 6 7 8 9 10 11 12 23; not told: none
+packed before bit 15:  0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 23; not told: none
+packed before bit 20:  0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 23 28 29 30; not told: none
+bit 2 before bit 23: 1
+bit 5 before bit 23: 0
+end: reached

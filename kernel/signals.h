@@ -105,3 +105,9 @@ void install_seccomp();
 extern "C" void idroid_enter_guest_regs(const uint64_t* regs) __attribute__((noreturn));
 // Userspace fast-svc entry jumped to from rewritten svc #0x80 trampolines (entry.S).
 extern "C" void idroid_fast_svc_entry();
+// Fault-contained 32-bit atomic compare-exchange on aligned guest memory (entry.S).
+// Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
+extern "C" int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired);
+extern "C" char idroid_guest_cas32_fault_lo[];
+extern "C" char idroid_guest_cas32_fault_hi[];
+extern "C" char idroid_guest_cas32_recover[];

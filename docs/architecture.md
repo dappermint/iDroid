@@ -24,8 +24,10 @@ app and links are structured, and where everything lives in the repository.
   experimental).
 - **Hardware is described, not emulated.** The IOKit registry is generated from the phone's
   own device tree (`fwprep registry`). Without GPU acceleration, the display is a
-  framebuffer service that Core Animation's software renderer draws into; touch and buttons
-  are HID event services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
+  framebuffer service that Core Animation's software renderer draws into; touch, buttons,
+  the ring/silent switch, the phone's accelerometer, gyroscope and magnetometer, and the
+  device motion and device orientation its motion coprocessor would report are HID event
+  services. With GPU acceleration, Metal runs over Vulkan on the phone's GPU
   ([gpu/README.md](../gpu/README.md)). Speaker output is handled by iDroid's own driver
   inside iOS (`guest/audio`), loaded by iOS's audio server as a third-party plugin.
 - **The Android app is the phone.** The app packages `ikernel` (and `fwprep` / `gpu-host`
@@ -52,8 +54,8 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    defined in `tools/fwprep/cache.go`.
 4. **IOKit registry (`fwprep registry`).** Compiles the device tree into
    `System/Library/Caches/idroid/registry.bin`. The app refreshes older registries at boot.
-   For local IPSW installs without a retained tree, fwprep updates the battery service in
-   the existing registry and leaves the Data volume in place.
+   For local IPSW installs without a retained tree, fwprep updates the battery and motion
+   sensor services in the existing registry and leaves the Data volume in place.
 5. **Data volume (`fwprep data`).** Creates what a restore leaves on an iPhone: Data volume
    directories, persona manifest, finished Setup Assistant state, missing-hardware daemons
    disabled, lock screen switched off (`SBDontLockEver` as a managed preference; keep it
@@ -62,6 +64,40 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
    files themselves live in the root directory).
 6. **Launchd jobs (`fwprep job`).** Registers iDroid's own guest daemons into the firmware's
    `launchd` job cache (`/System/Library/xpc/launchd.plist`).
+
+### A second device: Apple Watch (experimental)
+
+`fwprep install -device Watch7,1` makes a root out of watchOS 27.2 (24S118) for an Apple
+Watch Series 9 the same way. What differs is the firmware's, and fwprep and ikernel take it
+from the firmware, not from a switch:
+
+- **No OS cryptex.** The shared cache is on the System volume; `ikernel` looks for it in
+  the cryptex first and then there. The code patches are chosen by the cache's UUID.
+- **Identity.** `fwprep registry` writes `System/Library/Caches/idroid/identity` (model,
+  board, system version, panel) beside the registry for a root that is not the phone's;
+  `ikernel` answers `sysctl` and sizes the framebuffer from it, and is the phone without it.
+  The panel's shape reaches the app too: the GPU's host draws the guest's panel size
+  (`Gpu.java` passes the identity's `panel_width`/`panel_height` as `--mode`), and
+  `PanelView` lays the panel out by the size the display link's pictures carry
+  (`DisplayLink.frameSize`), which is that mode's: under hardware rendering the pictures go
+  to the layer, not through the link's frames, so the view's bitmap never sees them. A
+  watch's case keeps its own geometry (`WatchCase`), so its layout ignores the host's size.
+- **No personas.** A watch's `launchd` spawns nothing into a persona; a process without one
+  is in the system persona there.
+- **Carousel, not SpringBoard**, is kept in the job cache; setup (pairing with a phone) is
+  skipped with the firmware's own `ForceNoBuddy`.
+
+The watch's faces need Metal (without a device NanoTimeKit shows a fallback face): the watch
+draws through the GPU's host as the phone does, where the host takes the phone's GPU, with the
+Metal bundle linked once more for watchOS (`scripts/build-gpu.sh`, `gpu/bundle/compat/watch`);
+on the CPU elsewhere. It is told it runs on its battery (a watch that charges shows Nightstand
+mode when left alone) unless Settings says it is on its charger.
+
+In the app, `Device` names the two devices; the watch's root, firmware and logs are under
+`files/watch/`, the phone's where they always were, and the settings switch between them
+(one runs at a time). The watch's panel is drawn a whole number of times its
+own pixels inside a case (`WatchCase`), whose Digital Crown turns under a finger: the panel
+link's `IDCR` message, which ikernel hands on as a scroll event.
 
 ## Hardware rendering
 
@@ -84,13 +120,40 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
 - **Display & input (`PanelView.java`, `DisplayLink.java`, `PanelLink.java`).** Shows the
   panel full-screen under Android's hidden system bars and around camera cutouts (sized as
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
-  Android's volume keys map to iOS's volume keys, and with no lock screen the side button
-  does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward directly
-  to iOS (Home, Control Center); Android briefly overlays system bars when a swipe starts at
-  an edge.
+  Android's volume keys map to iOS's volume keys, Android's ringer mode is the position of
+  iOS's ring/silent switch (silent or vibrate is silent), and with no lock screen the side
+  button does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward
+  directly to iOS (Home, Control Center); Android briefly overlays system bars when a swipe
+  starts at an edge.
+  Android's back is iOS's where iOS has a use for it: a back gesture from the left edge is
+  iOS's own back swipe (followed as the finger moves from Android 14, which tells the app of
+  the gesture; before that only the middle of the edge, kept from Android, is iOS's), and one
+  from the right edge, or the back button, is iOS's Home: Android gives a back to the app on
+  every phone, which it does not do with a swipe up from the bottom. Before Android 14 the
+  edge is the one the panel saw the touch come down at before Android took it. The whole
+  right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
+  forward) does not reach it.
+- **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
+  magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
+  sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
+  link in iOS's units and with their times. What the iPhone's motion coprocessor would work
+  out comes from Android's sensor fusion: device motion (attitude from the game rotation
+  vector, rotation rate, user acceleration), which `locationd` reads through IOHIDLib's
+  FastPath from a latest sample shared between processes, and which way up the phone is
+  held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
+  to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
+  registry has no motion services).
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.
+- **Haptics (`HapticLink.java`).** iOS synthesizes its haptics as a waveform and plays it on an
+  audio device with the UID `Actuator`, which the speaker's driver has too (`guest/audio`). The
+  driver opens `/dev/idroid-haptic` while iOS runs that device, and `ikernel` connects it to
+  the app's `haptic.sock`. `HapticDetector` finds the taps and the vibrations in the
+  waveform, and `Haptics` plays them on the device's motor. Taps can use OPPO's linear motor
+  effects or RichTap on devices without Android click and tick primitives. Sustained vibrations
+  use Android's vibrator. iOS's haptic server starts once
+  `AHSFirmwareReadyNotifier` is in the IOKit registry (`add_haptics` in `kernel/iokit.cpp`).
 - **Battery (`BatteryLink.java`).** Sends Android's battery readings over an app-private Unix
   socket. The kernel checks the peer UID and waits up to two seconds for a valid initial report
   when the app configures the socket. IOKit reads one report per request and notifies clients
@@ -128,10 +191,11 @@ the app's network access:
 
 - **Panel link (`kernel/hostlink.h`).** A TCP socket on `127.0.0.1:27042` served by the
   guest process owning the framebuffer (`backboardd`). Frames (when the picture changes, at
-  most 30 FPS on the CPU path) and panel power state go out; touches and button events come
-  in. Serves multiple clients simultaneously (both the Android app and `tools/panel.py`).
+  most 30 FPS on the CPU path), panel power state and the motion sensors' rates go out;
+  touches, button events and sensor samples come in. Serves multiple clients simultaneously
+  (both the Android app and `tools/panel.py`).
 - **Audio link.** A second TCP socket on `127.0.0.1:27043`. The driver in iOS's audio server
-  (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing one output device named
+  (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
   `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
   48 kHz PCM to connected clients only while audio is playing. Everything above the driver
@@ -154,12 +218,12 @@ the app's network access:
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
-| `guest/audio/` | speaker driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
+| `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge daemon (`idroid-dns`) for `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
 | `gpu/` | hardware rendering: `gpu-host`, patches to `reims-vgpu` and `metal2vulkan`, Metal bundle compat stubs, device records, tests & perf scripts ([gpu/README.md](../gpu/README.md)) |
 | `app/` | the Android app (`dev.idroid.panel`, plain Java + JNI) |
-| `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell` or `app`) |
+| `scripts/` | build, run, boot, demo, test, and symbolication scripts; `device.sh` defines `IDROID_TARGET` (`shell`, `app` or `local`) |
 | `tests/guest/` | self-checking test programs that run as iOS processes (built with the iOS SDK, `arm64e`) |
 | `tests/host/` | tests of `ikernel`'s own parts, run on the device |
 | `docs/` | developer documentation and GPU engineering notes |

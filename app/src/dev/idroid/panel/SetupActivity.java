@@ -49,8 +49,9 @@ public final class SetupActivity extends Activity {
     private ScrollView scroll;
     private Button back, next;
 
-    /** The GPU's answer, once asked (it takes a few seconds). */
+    /** The GPU's answer, once asked (it takes a few seconds), and the device it was asked for: a watch's can differ. */
     private static Gpu.Probe gpu;
+    private static Device gpuFor;
     private static boolean probing;
 
     // The firmware step's moving parts, updated in place while a download runs.
@@ -164,13 +165,13 @@ public final class SetupActivity extends Activity {
     // ---- the steps ----
 
     private void welcome() {
-        title.setText(R.string.welcome_title);
-        text(body, getString(R.string.welcome_body, Setup.bytes(FirmwareDownload.TOTAL)), 16, WHITE);
+        title.setText(words(getText(R.string.welcome_title)));
+        text(body, getString(R.string.welcome_body, Setup.bytes(FirmwareDownload.total(this))), 16, WHITE);
         next.setText(R.string.welcome_start);
     }
 
     private void device() {
-        title.setText(R.string.device_title);
+        title.setText(words(getText(R.string.device_title)));
         text(body, getText(R.string.device_body), 16, WHITE);
         boolean ok = true;
 
@@ -190,9 +191,15 @@ public final class SetupActivity extends Activity {
         ok &= kernel;
         String release = Setup.kernelRelease();
         String shortRelease = release.split("-")[0];
-        item(R.string.device_kernel, kernel ? getString(R.string.device_kernel_ok, shortRelease)
-                : getString(R.string.device_kernel_bad, shortRelease, "5." + Setup.kernelMinor(cpu.pauth)),
-                kernel ? GREEN : RED);
+        String kernelText;
+        if (kernel)
+            kernelText = getString(R.string.device_kernel_ok, shortRelease);
+        else if (Boolean.TRUE.equals(cpu.pauth))
+            kernelText = getString(R.string.device_kernel_bad_pac);
+        else
+            kernelText = getString(R.string.device_kernel_bad, shortRelease,
+                    "5." + Setup.kernelMinor(cpu.pauth));
+        item(R.string.device_kernel, kernelText, kernel ? GREEN : RED);
 
         long mem = Setup.totalMemory(this);
         double gib = mem / (double) (1L << 30);
@@ -210,7 +217,7 @@ public final class SetupActivity extends Activity {
         item(R.string.device_storage, Kernel.hasFirmware(this) ? getString(R.string.device_storage_installed, free)
                 : storage ? getString(R.string.device_storage_ok, free)
                 : storageLocal ? getString(R.string.device_storage_local, free, Setup.bytes(Setup.storageNeeded(this)))
-                : getString(R.string.device_storage_low, free, Setup.bytes(Setup.STORAGE_NEEDED_LOCAL)),
+                : getString(R.string.device_storage_low, free, Setup.bytes(Setup.storageNeededLocal(this))),
                 storage ? GREEN : storageLocal ? AMBER : RED);
 
         if (!ok) {
@@ -222,8 +229,9 @@ public final class SetupActivity extends Activity {
     }
 
     private void gpu() {
-        title.setText(R.string.gpu_title);
+        title.setText(words(getText(R.string.gpu_title)));
         text(body, getString(R.string.gpu_body), 16, WHITE);
+        if (gpuFor != Device.current(this) && !probing) gpu = null;
         if (gpu == null) {
             ProgressBar spinner = new ProgressBar(this);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(GREEN));
@@ -233,10 +241,12 @@ public final class SetupActivity extends Activity {
             if (!probing) {
                 probing = true;
                 final android.content.Context app = getApplicationContext();
+                final Device asked = Device.current(this);
                 new Thread(() -> {
                     Gpu.Probe p = Gpu.probe(app);
                     main.post(() -> {
                         gpu = p;
+                        gpuFor = asked;
                         probing = false;
                         if (step == Step.GPU && !isFinishing()) render();
                     });
@@ -244,12 +254,23 @@ public final class SetupActivity extends Activity {
             }
             return;
         }
-        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
-        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES ? GREEN : AMBER);
+        int what = gpu == Gpu.Probe.YES ? R.string.gpu_ok : gpu == Gpu.Probe.APPS ? R.string.gpu_apps
+                : gpu == Gpu.Probe.NO_HOST ? R.string.gpu_no_host : R.string.gpu_refused;
+        item(R.string.gpu_title, getString(what), gpu == Gpu.Probe.YES || gpu == Gpu.Probe.APPS ? GREEN : AMBER);
+        if (gpu != Gpu.Probe.YES && gpu != Gpu.Probe.APPS) {
+            String detail = Gpu.probeDetail(this, gpu);
+            text(body, detail, 14, GREY);
+            Button copy = button(body, getString(R.string.gpu_copy), null);
+            copy.setOnClickListener(v -> {
+                getSystemService(ClipboardManager.class).setPrimaryClip(
+                        ClipData.newPlainText(getString(R.string.gpu_title), detail));
+                copy.setText(R.string.phantom_copied);
+            });
+        }
     }
 
     private void background() {
-        title.setText(R.string.background_title);
+        title.setText(words(getText(R.string.background_title)));
         text(body, getString(R.string.background_body), 16, WHITE);
 
         Setup.Phantom p = Setup.phantom(this);
@@ -336,16 +357,16 @@ public final class SetupActivity extends Activity {
     }
 
     private void firmware() {
-        title.setText(R.string.firmware_title);
+        title.setText(words(getText(R.string.firmware_title)));
         firmwareShape = firmwareShape();
         if (Kernel.hasFirmware(this)) {
             item(R.string.firmware_title, getString(R.string.firmware_installed), GREEN);
             return;
         }
         next.setEnabled(false);
-        String total = Setup.bytes(FirmwareDownload.TOTAL);
-        text(body, getString(R.string.firmware_body, FirmwareDownload.VERSION, FirmwareDownload.BUILD,
-                FirmwareDownload.DEVICE_NAME, total), 16, WHITE);
+        String total = Setup.bytes(FirmwareDownload.total(this));
+        Device device = Device.current(this);
+        text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
         if (DownloadService.localRunning()) {
             text(body, getString(R.string.local_install), 15, WHITE);
             progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -455,15 +476,15 @@ public final class SetupActivity extends Activity {
         FirmwareDownload.Status s = FirmwareDownload.status;
         boolean running = DownloadService.running();
         long done = running ? s.done : FirmwareDownload.have(this);
-        progress.setProgress((int) (done * 1000 / FirmwareDownload.TOTAL));
-        progressText.setText(getString(R.string.firmware_progress, Setup.bytes(done), Setup.bytes(FirmwareDownload.TOTAL)));
+        progress.setProgress((int) (done * 1000 / FirmwareDownload.total(this)));
+        progressText.setText(getString(R.string.firmware_progress, Setup.bytes(done), Setup.bytes(FirmwareDownload.total(this))));
         String detail = "";
         int color = GREY;
         switch (s.phase) {
             case CONNECTING: detail = getString(R.string.firmware_connecting); break;
             case DOWNLOADING:
                 if (s.speed > 0) detail = getString(R.string.firmware_speed, Setup.bytes((long) s.speed),
-                        Setup.duration(this, (long) ((FirmwareDownload.TOTAL - done) / s.speed)));
+                        Setup.duration(this, (long) ((FirmwareDownload.total(this) - done) / s.speed)));
                 break;
             case WAITING: detail = getString(R.string.firmware_waiting, s.retryIn); color = AMBER; break;
             case VERIFYING: detail = getString(R.string.firmware_verifying); break;
@@ -479,11 +500,11 @@ public final class SetupActivity extends Activity {
     }
 
     private void firstBoot() {
-        title.setText(R.string.first_boot_title);
+        title.setText(words(getText(R.string.first_boot_title)));
         text(body, getText(R.string.first_boot_body), 16, WHITE);
         boolean firmware = Kernel.hasFirmware(this);
         if (!firmware) text(body, getString(R.string.first_boot_no_firmware), 15, RED);
-        next.setText(R.string.first_boot_start);
+        next.setText(words(getText(R.string.first_boot_start)));
         next.setEnabled(firmware);
         next.setOnClickListener(v -> {
             Setup.markDone(this);
@@ -513,9 +534,14 @@ public final class SetupActivity extends Activity {
         return lp;
     }
 
+    /** The guide's words, for the device the app is now (Device.words). */
+    private CharSequence words(CharSequence s) {
+        return Device.current(this).words(s);
+    }
+
     private TextView text(LinearLayout parent, CharSequence s, float sp, int color) {
         TextView t = new TextView(this);
-        t.setText(s);
+        t.setText(words(s));
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         t.setTextColor(color);
         t.setLineSpacing(0, 1.2f);
@@ -536,13 +562,13 @@ public final class SetupActivity extends Activity {
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
         TextView l = new TextView(this);
-        l.setText(label);
+        l.setText(words(getText(label)));
         l.setTextColor(WHITE);
         l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         l.setTypeface(Typeface.DEFAULT_BOLD);
         words.addView(l);
         TextView f = new TextView(this);
-        f.setText(finding);
+        f.setText(words(finding));
         f.setTextColor(color == GREEN ? GREY : color);
         f.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         words.addView(f);
@@ -563,7 +589,7 @@ public final class SetupActivity extends Activity {
 
     private Button button(LinearLayout parent, String label, View.OnClickListener click) {
         Button b = new Button(this);
-        b.setText(label);
+        b.setText(words(label));
         b.setAllCaps(false);
         b.setOnClickListener(click);
         b.setBackgroundTintList(ColorStateList.valueOf(CARD));

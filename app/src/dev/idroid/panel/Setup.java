@@ -9,6 +9,7 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.os.StatFs;
 import android.provider.Settings;
+import android.system.ErrnoException;
 import android.system.Os;
 
 import java.io.BufferedReader;
@@ -33,9 +34,14 @@ final class Setup {
      * Free storage the whole installation needs, measured where the firmware goes: the
      * download, the images it holds and the files unpacked from them, at the most at once.
      */
-    static final long STORAGE_NEEDED = 50_000_000_000L;
+    static long storageNeededWhole(Context c) {
+        return Device.current(c).storageNeeded;
+    }
+
     /** From an IPSW already on the phone: the same, less the download, which is read in place. */
-    static final long STORAGE_NEEDED_LOCAL = STORAGE_NEEDED - FirmwareDownload.TOTAL;
+    static long storageNeededLocal(Context c) {
+        return storageNeededWhole(c) - FirmwareDownload.total(c);
+    }
     /** Less memory than an 8 GB device reports (part of it is the kernel's and the GPU's). */
     static final long MEMORY_RECOMMENDED = 7L << 30;
     /** The processor's features ikernel needs (README): LSE atomics. */
@@ -69,6 +75,7 @@ final class Setup {
      * layout. SpringBoard writes IconState.plist once it reaches the Home Screen.
      */
     static boolean firstBoot(Context c) {
+        if (Device.current(c) != Device.PHONE) return false;  // no SpringBoard, and no such wait
         return !new File(Kernel.home(c), "root/private/var/mobile/Library/SpringBoard/IconState.plist").exists();
     }
 
@@ -79,10 +86,10 @@ final class Setup {
         final String missingRequired;
         /** The features done without, or null. */
         final String emulated;
-        /** Pointer authentication (assumed where the features cannot be read): its keys need Linux 5.13. */
-        final boolean pauth;
+        /** Pointer authentication: its keys need Linux 5.13. null where it cannot be read. */
+        final Boolean pauth;
 
-        CpuCheck(String missingRequired, String emulated, boolean pauth) {
+        CpuCheck(String missingRequired, String emulated, Boolean pauth) {
             this.missingRequired = missingRequired;
             this.emulated = emulated;
             this.pauth = pauth;
@@ -101,9 +108,9 @@ final class Setup {
                 break;
             }
         } catch (IOException e) {
-            return new CpuCheck(null, null, true);  // not to be told: do not stand in the way
+            return new CpuCheck(null, null, null);  // unknown: do not assume PAuth
         }
-        if (have.isEmpty()) return new CpuCheck(null, null, true);
+        if (have.isEmpty()) return new CpuCheck(null, null, null);
         return new CpuCheck(missingFeatures(have, CPU_REQUIRED), missingFeatures(have, CPU_EMULATED),
                 have.contains("paca"));
     }
@@ -122,17 +129,33 @@ final class Setup {
     /**
      * The Linux release ikernel needs, as 5.x: 5.13 where the processor has pointer
      * authentication (PR_PAC_SET_ENABLED_KEYS turns its keys off), 5.10 otherwise: what else
-     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Not tried below 6.1.
+     * ikernel uses is older (pidfd_getfd, 5.6, with a fallback). Unknown counts as 5.13:
+     * that is the version the fallback below needs. Not tried below 6.1.
      */
-    static int kernelMinor(boolean pauth) {
-        return pauth ? 13 : 10;
+    static int kernelMinor(Boolean pauth) {
+        return Boolean.FALSE.equals(pauth) ? 10 : 13;
     }
 
-    static boolean kernelOk(boolean pauth) {
+    static boolean kernelOk(Boolean pauth) {
+        if (Boolean.FALSE.equals(pauth)) return kernelVersionOk(kernelMinor(false));
+        // 5.13+, or a kernel with the prctl backported (Android 5.10 GKI). No key is
+        // selected, so this process's key state does not change.
+        try {
+            Os.prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0, 0, 0, 0);
+            return true;
+        } catch (ErrnoException e) {
+            // Where the features could not be read, a failed probe is not proof of a PAuth
+            // CPU: a non-PAuth 5.13 kernel passes this probe with EINVAL too. Keep the
+            // version fallback there; a known-PAuth CPU with no prctl is a real failure.
+            return pauth == null && kernelVersionOk(kernelMinor(true));
+        }
+    }
+
+    private static boolean kernelVersionOk(int minor) {
         String[] v = kernelRelease().split("[.-]");
         try {
-            int major = Integer.parseInt(v[0]), minor = Integer.parseInt(v[1]);
-            return major > 5 || (major == 5 && minor >= kernelMinor(pauth));
+            int major = Integer.parseInt(v[0]), vminor = Integer.parseInt(v[1]);
+            return major > 5 || (major == 5 && vminor >= minor);
         } catch (RuntimeException e) {
             return true;
         }
@@ -149,12 +172,12 @@ final class Setup {
     }
 
     /**
-     * Free storage still needed to download and install the firmware: STORAGE_NEEDED less
-     * what is already in files/firmware/, floored at STORAGE_NEEDED_LOCAL for unpacking.
+     * Free storage still needed to download and install the firmware: storageNeededWhole less
+     * what is already in the firmware directory, floored at storageNeededLocal for unpacking.
      */
     static long storageNeeded(Context c) {
-        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.TOTAL));
-        return STORAGE_NEEDED - have;
+        long have = Math.max(0L, Math.min(FirmwareDownload.have(c), FirmwareDownload.total(c)));
+        return storageNeededWhole(c) - have;
     }
 
     /** For testing the guide on a device without the room: a file `setup-ignore-space` beside the root. */
@@ -162,9 +185,9 @@ final class Setup {
         return storageOk(c, storageNeeded(c));
     }
 
-    /** Room to install from an IPSW on the phone (STORAGE_NEEDED_LOCAL). */
+    /** Room to install from an IPSW on the phone (storageNeededLocal). */
     static boolean storageOkLocal(Context c) {
-        return storageOk(c, STORAGE_NEEDED_LOCAL);
+        return storageOk(c, storageNeededLocal(c));
     }
 
     private static boolean storageOk(Context c, long needed) {
@@ -202,8 +225,17 @@ final class Setup {
             // not readable by this app
         }
         if (v == null || v.isEmpty()) v = property("persist.sys.fflag.override." + flag);
-        if ("false".equalsIgnoreCase(v)) return Phantom.OFF;
+        if (!flagOn(v)) return Phantom.OFF;
         return prefs(c).getBoolean(PHANTOM_ADB, false) ? Phantom.ADB : Phantom.ON;
+    }
+
+    /**
+     * A feature flag as Android's FeatureFlagUtils reads it: set, it is on only if it says
+     * "true" (any case); unset, it is the flag's default, and the phantom monitor's is on.
+     * So "0" - which some ROMs' settings and ADB recipes write - is off, as Android takes it.
+     */
+    private static boolean flagOn(String v) {
+        return v == null || v.isEmpty() || Boolean.parseBoolean(v);
     }
 
     static void phantomLiftedWithAdb(Context c) {

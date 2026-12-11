@@ -24,6 +24,7 @@
     <string name="device_kernel">Linux 内核</string>
     <string name="device_kernel_ok">%1$s</string>
     <string name="device_kernel_bad">%1$s：需要 %2$s 或更新。系统更新也许能带来新内核。</string>
+    <string name="device_kernel_bad_pac">未找到具有所需 PAC 功能的内核。</string>
     <string name="device_memory">内存</string>
     <string name="device_memory_ok">%1$s</string>
     <string name="device_memory_low">%1$s：建议 8 GB。iOS 可能较慢，或被 Android 结束。</string>
@@ -38,8 +39,11 @@
     <string name="gpu_body">iOS 尽量用这台设备的 GPU 绘制。没有 GPU 时 iOS 用处理器绘制：能用，但很慢。</string>
     <string name="gpu_checking">正在检测 GPU…</string>
     <string name="gpu_ok">GPU 可以为 iOS 绘制。</string>
+    <string name="gpu_apps">GPU 可以绘制手表的表盘和应用；屏幕由处理器合成。</string>
     <string name="gpu_no_host">这个版本的 App 不带 GPU 支持：iOS 将用处理器绘制。</string>
     <string name="gpu_refused">GPU 无法为 iOS 绘制：iOS 将用处理器绘制（较慢）。</string>
+    <string name="gpu_detail_missing">没有记录 GPU 检测的详情。</string>
+    <string name="gpu_copy">复制</string>
 
     <string name="background_title">后台运行</string>
     <string name="background_body">iOS 由几百个进程组成。Android 会结束一个 App 超过 32 个的子进程（“幽灵进程”限制），除非解除这个限制，否则 iOS 会被结束。</string>
@@ -66,7 +70,7 @@
     <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
-    <string name="firmware_body">适用于 %3$s 的 iOS %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
+    <string name="firmware_body">适用于 %3$s 的 %5$s %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
     <string name="firmware_installed">固件已安装。</string>
     <string name="firmware_metered">当前是计费网络（移动数据？），下载量为 %1$s。</string>
     <string name="firmware_download">下载</string>
@@ -113,6 +117,7 @@
     <string name="ipa_no_payload">%1$s 里没有 App（缺少 Payload 文件夹）。</string>
     <string name="ipa_no_ios">请先在 iDroid 中完成 iOS 的设置。</string>
     <string name="ipa_no_space">存储空间不足：需要 %1$s，可用 %2$s。</string>
+    <string name="ipa_phone_only">App 只能安装到 iPhone：请先在设置中切换到 iPhone。</string>
     <string name="ipa_read_failed">无法读取 %1$s。</string>
 
     <string name="local_open">打开本地 IPSW</string>
@@ -125,15 +130,22 @@
     <string name="settings_title">设置</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_update">检查更新</string>
+    <string name="settings_device">设备</string>
+    <string name="settings_device_current">当前运行</string>
+    <string name="settings_device_switch">切换到 %1$s？</string>
+    <string name="settings_device_switch_detail">%1$s 会关机，里面的数据保留。还没有固件的设备会先下载自己的固件。</string>
+    <string name="settings_watch_charger">手表放在充电器上</string>
+    <string name="settings_watch_charger_on">开：随手机充电，闲置时进入床头钟模式</string>
+    <string name="settings_watch_charger_off">关：戴在手上，使用电池</string>
+    <string name="settings_device_busy">正在下载或安装固件，请先暂停或等它完成。</string>
     <string name="settings_feedback">反馈问题</string>
-    <string name="settings_feedback_detail">在 GitHub 上提交，自动附上这台设备的信息</string>
+    <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
     <string name="settings_logs">分享日志</string>
     <string name="settings_logs_detail">iOS、GPU 和安装过程的日志，打包成 ZIP 文件</string>
     <string name="logs_collecting">正在收集日志…</string>
     <string name="logs_failed">收集日志失败：%1$s</string>
     <string name="settings_about">关于</string>
     <string name="settings_licenses">开源许可</string>
-    <string name="feedback_template">**发生了什么**\n\n\n**之前做了什么**\n\n\n**期望的结果**\n\n\n**日志**：在 iDroid 的设置里点“分享日志”，把得到的 ZIP 文件拖到这里作为附件。\n\n**设备信息**（由 iDroid %1$s 填写）\n\n%2$s</string>
     <string name="about_body">iDroid 在一个 Android App 里运行 iPhone 的系统 iOS，直接跑在这台设备的处理器上。</string>
     <string name="about_site">网站</string>
     <string name="about_source">源代码</string>

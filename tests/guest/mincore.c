@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // mincore as XNU answers it: mapped and touched memory is in core, a hole succeeds and
-// reports 0, only an address outside the user range fails. And what depends on it:
+// is not in core, and no address is refused (tests/abi/mincore.c has XNU's own answers). And what depends on it:
 // libsqlite3 checks an FTS tokenizer's function pointers with mincore before it takes
 // the module (fts3_tokenizer(name, pointer)), and traps if the call fails.
 #include <errno.h>
@@ -30,7 +30,7 @@ int main(void) {
   errno = 0;
   r = mincore((void*)0xffffff8000000000ull, 8, &one);
   printf("outside the user range: %d errno %d\n", r, errno);
-  bad += r != -1 || errno != EINVAL;
+  bad += r != 0;  // XNU refuses no address (tests/abi/mincore.c)
 
   // The FTS3 tokenizer registration the system's databases do at open (this sqlite takes
   // the arguments only as bound parameters).

@@ -33,7 +33,7 @@ import java.io.InputStream;
 /**
  * The app's settings: what the launcher's shortcut opens (a long press on the app's icon,
  * res/xml/shortcuts.xml). Checking for a new version (UpdateCheck), reporting a problem on
- * GitHub with this device's facts filled in, about the app, and the licenses. A task of its
+ * GitHub, about the app, and the licenses. A task of its
  * own (AndroidManifest.xml), so that opening it leaves iOS's where it is.
  */
 public final class SettingsActivity extends Activity {
@@ -172,6 +172,19 @@ public final class SettingsActivity extends Activity {
                     v -> handlePermissionTap(Manifest.permission.POST_NOTIFICATIONS));
         }
         refreshPermissions();
+        g = group(getString(R.string.settings_device));
+        for (Device d : Device.values()) {
+            boolean now = d == Device.current(this);
+            String detail = d.system + " " + d.version + (now ? " · " + getString(R.string.settings_device_current) : "");
+            row(g, d.name, detail, v -> { if (!now) switchTo(d); });
+        }
+        if (Device.current(this) == Device.WATCH) {
+            // On a wrist by default: a watch on its charger shows Nightstand mode when left alone.
+            boolean on = BatteryLink.watchOnCharger(this);
+            row(g, getString(R.string.settings_watch_charger),
+                    getString(on ? R.string.settings_watch_charger_on : R.string.settings_watch_charger_off),
+                    v -> { BatteryLink.setWatchOnCharger(this, !on); go(Page.MAIN); });
+        }
         g = group(null);
         row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());
         logsDetail = row(g, getString(R.string.settings_logs), getString(R.string.settings_logs_detail), v -> shareLogs());
@@ -227,6 +240,35 @@ public final class SettingsActivity extends Activity {
         try {
             startActivity(intent);
         } catch (RuntimeException ignored) { }
+    }
+
+    /**
+     * Makes the app the other device: the one that runs is powered off, and the app opens
+     * again as the other, at the guide's firmware step if that one has none yet. Not while a
+     * firmware is downloaded or installed: that is the current device's.
+     */
+    private void switchTo(Device d) {
+        if (DownloadService.running()) {
+            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(getString(R.string.settings_device_switch, d.name))
+                .setMessage(getString(R.string.settings_device_switch_detail, Device.current(this).name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> {
+                    final android.content.Context app = getApplicationContext();
+                    new Thread(() -> {
+                        Kernel.switchTo(app, d);
+                        runOnUiThread(() -> {
+                            startActivity(new android.content.Intent(app, MainActivity.class)
+                                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                            | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
+                            finish();
+                        });
+                    }, "switch device").start();
+                })
+                .show();
     }
 
     private void about() {
@@ -334,7 +376,6 @@ public final class SettingsActivity extends Activity {
         });
     }
 
-    /** A new issue on GitHub, its text started with this device's facts. */
     /** The logs in an archive (LogShare), made on a thread of its own, then the share sheet. */
     private void shareLogs() {
         if (collecting) return;
@@ -366,12 +407,16 @@ public final class SettingsActivity extends Activity {
         }, "logs").start();
     }
 
+    /**
+     * GitHub's chooser of what to open: the bug form (ISSUE_TEMPLATE/bug.yml), or Discussions
+     * for a question or an idea. Not issues/new with a text, which opens a blank issue past the
+     * form. The device's facts reach the report in the logs' device.txt.
+     */
     private void feedback() {
-        String issue = getString(R.string.feedback_template, version(), device(this));
-        UpdateCheck.open(this, SOURCE + "/issues/new?body=" + Uri.encode(issue));
+        UpdateCheck.open(this, SOURCE + "/issues/new/choose");
     }
 
-    /** This device and app, as a Markdown list: a new issue's text, the logs' device.txt. */
+    /** This device and app, as a Markdown list: the logs' device.txt. */
     static String device(android.content.Context c) {
         StringBuilder s = new StringBuilder();
         s.append("- iDroid: ").append(UpdateCheck.currentVersion(c)).append('\n');

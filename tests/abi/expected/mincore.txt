@@ -1,0 +1,15 @@
+page size: 16384
+three pages, the first touched: r=0 errno=0 in core 1 0 0
+this program's code: r=0 errno=0 in core 1
+unmapped: r=0 errno=0 byte -128
+above every user address: r=0 errno=0 byte -128
+no vector: r=-1 errno=14
+read-only vector, mapped page: r=-1 errno=14
+unmapped vector, mapped page: r=-1 errno=14
+read-only vector, unmapped page: r=-1 errno=14
+read-only vector, above every user address: r=-1 errno=14
+length that wraps past zero: r=-1 errno=22 byte 9
+the last page of all: r=-1 errno=22 byte 9
+the last page of all, less a byte: r=-1 errno=22 byte 9
+no length: r=0 errno=0 byte 9
+end: reached

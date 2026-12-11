@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "identity.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
 #include "log.h"
@@ -47,6 +49,13 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+
+// The cache's main file as the guest names it: in g_cache_dir, wherever that is.
+const char* cache_guest_path() {
+  static char p[320];
+  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  return p;
+}
 char g_wr_files[kMaxWrFiles][path::kMax];
 int g_nwr_files = 0;
 WrMap g_wr_maps[kMaxWrMaps];
@@ -165,16 +174,17 @@ void make_dynamic_region(const char* guest_dir) {
   uint32_t objid[2] = {static_cast<uint32_t>(g_cache.ino), static_cast<uint32_t>(g_cache.ino >> 32)};
   memcpy(p + 16, fsid, 8);
   memcpy(p + 24, objid, 8);
+  // The OS cryptex's path is empty where the cache is on the System volume (watchOS).
+  static const char kCryptex[] = "/System/Cryptexes/OS";
+  bool cryptex = strncmp(guest_dir, kCryptex, sizeof kCryptex - 1) == 0;
   uint32_t cryptex_off = 80;
   memcpy(p + 32, &cryptex_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cryptex_off), "/System/Cryptexes/OS");
+  strcpy(reinterpret_cast<char*>(p + cryptex_off), cryptex ? kCryptex : "");
   uint32_t cache_off = 256;
   memcpy(p + 36, &cache_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cache_off),
-         "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+  strcpy(reinterpret_cast<char*>(p + cache_off), cache_guest_path());
   mprotect(p, len, PROT_READ);
-  register_file(g_cache.dev, g_cache.ino, "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
-  (void)guest_dir;
+  register_file(g_cache.dev, g_cache.ino, cache_guest_path());
 }
 
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
@@ -199,6 +209,126 @@ void restore_metal_compositor() {
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+}
+
+// The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
+// window server's two, and the face gallery left empty): fwprep wrote what its patches
+// replaced into a file beside the cache when it prepared this firmware (restoreFile in
+// tools/fwprep/cache.go: "uuid HEX", then "ADDRESS WORD" a line), and those words go back, in
+// this process's copy of the pages. Nothing of the firmware is in ikernel for it. The file
+// must be this cache's, by the UUID in the cache's header; a root without one (prepared
+// before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
+// from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
+// those of fwprep's second file, which has all but the window server's (appsRestoreFile).
+void restore_replaced_words(const char* host_dir) {
+  char p[path::kMax];
+  snprintf(p, sizeof p, "%s/%s", host_dir,
+           gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    logf("ikernel: no %s: the window server stays on the CPU", p);
+    return;
+  }
+  char text[4096];
+  ssize_t n = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (n <= 0) return;
+  text[n] = 0;
+  static const char kHex[] = "0123456789abcdef";
+  char uuid[40] = "uuid ";
+  for (int i = 0; i < 16; i++) {
+    uuid[5 + 2 * i] = kHex[g_cache.uuid[i] >> 4];
+    uuid[6 + 2 * i] = kHex[g_cache.uuid[i] & 15];
+  }
+  uuid[37] = '\n';
+  uuid[38] = 0;
+  if (strncmp(text, uuid, 38) != 0) {
+    logf("ikernel: %s is another cache's: the window server stays on the CPU", p);
+    return;
+  }
+  struct Word { uint64_t addr; uint32_t word; };
+  Word words[64];
+  int count = 0;
+  for (char* line = text + 38; *line && count < 64;) {
+    char* end;
+    uint64_t addr = strtoull(line, &end, 16);
+    if (end == line || *end != ' ') break;
+    char* word = end + 1;
+    uint64_t w = strtoull(word, &end, 16);
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) break;
+    if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
+      logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
+           (unsigned long long)addr);
+      return;
+    }
+    words[count++] = {addr, static_cast<uint32_t>(w)};
+    line = *end ? end + 1 : end;
+  }
+  for (int i = 0; i < count; i++)
+    if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
+        !vm::write_code(words[i].addr, &words[i].word, 4))
+      fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
+  logf("ikernel: %d words of the cache restored for the GPU (%s)", count, p);
+}
+
+// Every iPhone's counter runs at 24 MHz, and the firmware's audio libraries were built
+// knowing it: they turn mach_absolute_time() into seconds with a constant, 1/24000000, where
+// other code asks mach_timebase_info. Where the guest's clock has another rate (the host's
+// counter: 13, 19.2, 24, 38.4 or 1000 MHz) the two disagree. The haptic synthesizer takes its own
+// time from the constant and an event's from the timebase: at 13 MHz every event is in its
+// future, and none ever plays. The constants, literals each library keeps one of, get the
+// clock's rate, in this process's copy of the pages (its children inherit it). The addresses
+// are the known cache's, the literals of these values that the code next to them converts a
+// time with; where one holds another value the cache is another, and none is touched. Not a
+// patch of fwprep's (codePatches): the value is the device's that runs the system, and a
+// cache may be prepared on another machine.
+void set_counter_rate() {
+  constexpr double kPhoneRate = 24000000.0;
+  const double rate = static_cast<double>(commpage::frequency());
+  if (rate == kPhoneRate) return;
+  static const uint64_t kSecondsPerTick[] = {
+      0x19F1C62F0,  // AudioToolboxCore
+      0x1B2551B70,  // AudioToolbox (the haptic server and its synthesizer)
+      0x1C1260F88,  // AVFAudio
+      0x206EEF170,  // libAudioDSP
+      0x20DB734B0,  // PHASE
+      0x2265294A8,  // libEmbeddedSystemAUs
+      0x22BEA84B8,  // CoreAudio
+      0x22C2318F8,  // VoiceProcessor
+      0x22C306EC0,  // CoreHaptics
+      0x24BC61C90,  // CoreMIDI
+      0x2833A3D10,  // GameControllerServer
+      0x2C69B7320,  // libAudioDSPCore
+  };
+  static const uint64_t kTicksPerSecond[] = {
+      0x19F1C5EF0,  // AudioToolboxCore
+      0x1B2551A20,  // AudioToolbox
+      0x1C1260F90,  // AVFAudio
+      0x206EEFDD0,  // libAudioDSP
+      0x2070822E8,  // AudioDSPGraph
+      0x20DB73500,  // PHASE
+      0x226528FE8,  // libEmbeddedSystemAUs
+      0x22BEA82F8,  // CoreAudio
+      0x22C231B98,  // VoiceProcessor
+      0x2C0DB7CD8,  // caulk
+  };
+  auto holds = [](uint64_t addr, double v) {
+    return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
+           memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
+  };
+  bool known = true;
+  for (uint64_t a : kSecondsPerTick) known = known && holds(a, 1 / kPhoneRate);
+  for (uint64_t a : kTicksPerSecond) known = known && holds(a, kPhoneRate);
+  if (!known) {
+    logf("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
+    return;
+  }
+  auto put = [](uint64_t addr, double v) {
+    if (!vm::write_code(addr, &v, sizeof v))
+      fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
+  };
+  for (uint64_t a : kSecondsPerTick) put(a, 1 / rate);
+  for (uint64_t a : kTicksPerSecond) put(a, rate);
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -504,6 +634,20 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+const char* shared_cache_dir() {
+  // iOS keeps the cache in the OS cryptex; watchOS has none and keeps it on the System volume.
+  static const char* const kDirs[] = {"/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+                                      "/System/Library/Caches/com.apple.dyld"};
+  static const char* found = nullptr;
+  if (found) return found;
+  for (const char* d : kDirs) {
+    char guest[path::kMax], host[path::kMax];
+    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+  }
+  return found = kDirs[0];
+}
+
 void map_shared_cache(const char* guest_dir) {
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -528,7 +672,10 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) restore_metal_compositor();
+  if (gpu::present()) {
+    if (identity::phone()) restore_metal_compositor(); else restore_replaced_words(host);
+  }
+  if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
@@ -575,8 +722,7 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
-    register_file(g_cache.dev, g_cache.ino,
-                  "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+    register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {
       int fd = open(g_wr_files[f], O_RDONLY | O_CLOEXEC);
       if (fd < 0) fatal("open %s: %s", g_wr_files[f], strerror(errno));

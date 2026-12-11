@@ -33,7 +33,9 @@ final class AudioLink {
 
     private final Context context;
     private final Object micPermLock = new Object();
-    private volatile boolean running;
+    private volatile boolean running = true;
+    private boolean started;
+    private int port;
     private volatile HostSocket socket;
     private volatile HostSocket micSocket;
     private Thread thread;
@@ -47,9 +49,10 @@ final class AudioLink {
         this.context = context != null ? context.getApplicationContext() : null;
     }
 
-    synchronized void start() {
-        if (running) return;
-        running = true;
+    synchronized void start(int panelPort) {
+        if (!running || started) return;
+        started = true;
+        port = panelPort;
         thread = new Thread(this::run, "audio-link");
         thread.start();
         if (context != null) {
@@ -94,8 +97,11 @@ final class AudioLink {
         byte[] header = new byte[16];
         while (running) {
             AudioTrack track = null;
-            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, PORT)) {
-                socket = s;
+            try (HostSocket s = HostSocket.connect(SOCKET_SUFFIX, port > 0 ? port + 1 : 0)) {
+                synchronized (this) {
+                    if (!running) break;
+                    socket = s;
+                }
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);
                 ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
@@ -156,7 +162,9 @@ final class AudioLink {
             } catch (IOException | RuntimeException e) {
                 // Not running yet, gone, or no way to play this: try again.
             } finally {
-                socket = null;
+                synchronized (this) {
+                    socket = null;
+                }
                 if (track != null) track.release();
             }
             try {
@@ -182,7 +190,7 @@ final class AudioLink {
                 continue;
             }
             AudioRecord record = null;
-            try (HostSocket s = HostSocket.connect(MIC_SOCKET_SUFFIX, MIC_PORT)) {
+            try (HostSocket s = HostSocket.connect(MIC_SOCKET_SUFFIX, port > 0 ? port + 3 : 0)) {
                 micSocket = s;
                 DataInputStream in = new DataInputStream(s.getInputStream());
                 in.readFully(header);

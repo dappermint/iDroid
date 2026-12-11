@@ -54,7 +54,7 @@ int main(void) {
   pthread_create(&th, NULL, waiter, NULL);
   usleep(200000);
   bad |= mach_port_insert_member(self, port, set_b) != KERN_SUCCESS;
-  bad |= sets_of(port) != 2;
+  bad |= sets_of(port) != 1;  // mps_pset says whether it is in a set, not in how many
   bad |= send_to(port, 100) != KERN_SUCCESS;
   pthread_join(th, NULL);
   printf("receiver on the first set got %d\n", g_got);

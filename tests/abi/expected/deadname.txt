@@ -1,0 +1,33 @@
+no request: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+deallocate: kr=0
+no request, after deallocate: dead kr=15 refs=99, send kr=15 refs=99, type kr=15 0
+request dead-name: kr=0 prev null 1
+dead-name request: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+dead-name's notification: id=72 size=36 names it 1
+dead-name request, notification taken: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+dead-name request, one deallocate: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+request send-possible: kr=0
+send-possible request: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+send-possible's notification: id=72 size=36 names it 1
+request whose port died first: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+cancel: kr=0 prev valid 1
+cancelled request: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+no notification of it: kr=0x10004003
+cancel after the port died: kr=0 prev null 1
+cancelled after the port died: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+cancel dead-name on a dead name: kr=0 prev null 1
+cancel send-possible on a dead name: kr=0 prev null 1
+dead name after the two: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+on a dead name, dead-name, sync 0: kr=4 prev null 1
+on a dead name, dead-name, sync 0, the name: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+on a dead name, dead-name, sync 0, its port gets: id=71 size=24 names it 0
+on a dead name, dead-name, sync 1: kr=4 prev null 1
+on a dead name, dead-name, sync 1, the name: dead kr=0 refs=1, send kr=0 refs=0, type kr=0 0x100000
+on a dead name, dead-name, sync 1, its port gets: id=71 size=24 names it 0
+on a dead name, send-possible, sync 0: kr=0 prev null 1
+on a dead name, send-possible, sync 0, the name: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+on a dead name, send-possible, sync 0, its port gets: id=72 size=36 names it 1
+on a dead name, send-possible, sync 1: kr=0 prev null 1
+on a dead name, send-possible, sync 1, the name: dead kr=0 refs=2, send kr=0 refs=0, type kr=0 0x100000
+on a dead name, send-possible, sync 1, its port gets: id=72 size=36 names it 1
+end: reached

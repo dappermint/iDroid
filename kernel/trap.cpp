@@ -212,6 +212,13 @@ void dispatch(ucontext_t* uc) {
   Ctx c{uc, current_thread()};
   uint64_t* x = c.x();
   uint64_t num = x[16];
+  // The ARM time traps use a 32-bit call number in w16. The guest never sleeps.
+  // XNU osfmk/mach/arm/traps.h: MACH_ARM_TRAP_ABSTIME and MACH_ARM_TRAP_CONTTIME.
+  constexpr int32_t kArmAbsTime = -3, kArmContTime = -4;
+  if (static_cast<int32_t>(num) == kArmAbsTime || static_cast<int32_t>(num) == kArmContTime) {
+    x[0] = commpage::absolute_time();
+    return;
+  }
   if (num == 0x80000000ull) {  // platform call
     switch (static_cast<uint32_t>(x[3])) {
       case 2:  // set cthread: the guest's TPIDRRO_EL0, which its code reads from x18
@@ -327,8 +334,8 @@ int idroid_leaf_svc_dispatch(idroid::ThreadHost* th, ucontext_t* uc) {
       case idroid::gen::M_mach_timebase_info_trap: {
         uint64_t dst = x[0];
         if (!idroid::trap::leaf_range_in_guest(dst, 8)) return 0;
-        uint32_t numer = static_cast<uint32_t>(idroid::commpage::g_timebase_numer);
-        uint32_t denom = static_cast<uint32_t>(idroid::commpage::g_timebase_denom);
+        uint32_t numer = static_cast<uint32_t>(idroid::commpage::kTimebaseNumer);
+        uint32_t denom = static_cast<uint32_t>(idroid::commpage::kTimebaseDenom);
         __builtin_memcpy(reinterpret_cast<void*>(dst), &numer, 4);
         __builtin_memcpy(reinterpret_cast<void*>(dst + 4), &denom, 4);
         x[0] = 0;

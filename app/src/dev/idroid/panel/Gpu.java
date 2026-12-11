@@ -32,7 +32,9 @@ final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
     private static final String SOCKET = BuildConfig.GPU_SOCKET;
+    /** The Metal bundle: the phone's, and the same marked as watchOS's for the watch. */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
+    private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
     /** The GPU's host, as the package carries it. */
     static final String HOST = "libgpuhost.so";
     static final String[] PROGRAMS = {HOST, "libreims_vgpu_compile.so", "libidroidrelay.so"};
@@ -55,6 +57,11 @@ final class Gpu {
      * where there is no host to start (a package built without it, a file `no-gpu` beside
      * the root, a GPU the library does not take): iOS then draws on the CPU. The driver the
      * last boot's host had is tried first, then the other, where the package carries Turnip.
+     * A watch's system asks less of a GPU than a phone's: where no driver's device is over
+     * metal2vulkan's floor, its host is tried once more under the small floor (floor.rs,
+     * `small`: ARM's Mali-G78 is over that one), and then draws for the apps alone, the window
+     * server compositing on the CPU (`--gpu-not backboardd`; the translator refuses the
+     * two-plane blends it composites with).
      */
     static List<String> start(Context c, File home) {
         String libs = c.getApplicationInfo().nativeLibraryDir;
@@ -63,9 +70,16 @@ final class Gpu {
         File dir = new File(home, "gpu"), log = new File(home, "gpu-host.log");
         new File(dir, "tmp").mkdirs();
         try {
-            installBundle(c, new File(home, "root/System/Library/Extensions/reims-graphics.bundle"));
+            if (!installBundle(c, Device.current(c) == Device.WATCH ? WATCH_BUNDLE : BUNDLE,
+                    new File(home, "root/System/Library/Extensions/reims-graphics.bundle"))) {
+                return Collections.emptyList();  // a package without this device's bundle
+            }
             log.delete();
+            boolean watch = Device.current(c) == Device.WATCH;
+            boolean stuck = false;
+            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, home)) {
+                boolean small = pass == 1;
                 // The host runs as this app's own UID, so it connects directly to our abstract
                 // display link socket without spawning libidroidrelay.so.
                 // For debugging, a file gpu-host.args beside the root, one argument a line: the
@@ -76,19 +90,30 @@ final class Gpu {
                 cmd.addAll(driver(c, turnip));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty()) cmd.add("-v"); else cmd.addAll(flags);
+                // The pictures are the guest's panel (--mode): the app lays the panel out by
+                // them, and the identity says what the guest was told to draw. A watch's stay the
+                // iPhone's, as its case is sized from the watch's own (PanelView, WatchCase).
+                if (Device.current(c) != Device.WATCH) {
+                    int[] panel = panel(home);
+                    if (panel != null)
+                        Collections.addAll(cmd, "--mode", panel[0] + "x" + panel[1]);
+                }
                 Collections.addAll(cmd, "--display", "@" + BuildConfig.DISPLAY_SOCKET, SOCKET);
                 long from = log.length();
-                Process p = launch(cmd, dir, log);
+                Process p = launch(cmd, dir, log, small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, SOCKET)) {
-                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver") + ")");
+                    Log.i(TAG, "the GPU's host is up (" + (turnip ? "Turnip" : "the device's driver")
+                            + (small ? ", for the apps alone" : "") + ")");
                     remember(c, home, turnip);
-                    return options(c);
+                    List<String> o = options(c, home);
+                    if (small) Collections.addAll(o, "--gpu-not", "backboardd");
+                    return o;
                 }
                 boolean ended = end(p);
                 Log.w(TAG, "the GPU's host did not start with " + (turnip ? "Turnip" : "the device's driver"));
                 // One that has not ended may still hold the socket: no other is tried.
-                if (!ended) break;
+                if (!ended) { stuck = true; break; }
             }
             Log.w(TAG, "no GPU's host (files/gpu-host.log): drawing on the CPU");
         } catch (IOException | InterruptedException e) {
@@ -97,7 +122,8 @@ final class Gpu {
         return Collections.emptyList();
     }
 
-    enum Probe { YES, NO_HOST, REFUSED }
+    /** APPS: for the apps alone, the window server compositing on the CPU (the second pass of `start`). */
+    enum Probe { YES, APPS, NO_HOST, REFUSED }
 
     /**
      * Can this device's GPU draw for iOS? The host is started as a boot starts it (without
@@ -113,20 +139,23 @@ final class Gpu {
         new File(dir, "tmp").mkdirs();
         log.delete();
         try {
+            boolean watch = Device.current(c) == Device.WATCH;
+            boolean stuck = false;
+            for (int pass = 0; pass < (watch ? 2 : 1) && !stuck; pass++)
             for (boolean turnip : drivers(c, null)) {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, turnip));
                 Collections.addAll(cmd, "-v", SOCKET + "-probe");
                 long from = log.length();
-                Process p = launch(cmd, dir, log);
+                Process p = launch(cmd, dir, log, pass == 1);
                 boolean up = listens(p, log, from, SOCKET + "-probe");
                 boolean ended = end(p);
                 if (up) {
                     remember(c, home, turnip);
-                    return Probe.YES;
+                    return pass == 1 ? Probe.APPS : Probe.YES;
                 }
-                if (!ended) break;
+                if (!ended) { stuck = true; break; }
             }
             Log.w(TAG, "the GPU's host did not start (files/gpu-probe.log)");
         } catch (IOException | InterruptedException e) {
@@ -207,12 +236,13 @@ final class Gpu {
     }
 
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
-    private static Process launch(List<String> cmd, File dir, File log) throws IOException {
+    private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
         ProcessBuilder b = new ProcessBuilder(cmd)
                 .directory(dir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         b.environment().put("HOME", dir.getPath());
+        if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }
@@ -236,11 +266,59 @@ final class Gpu {
         return false;
     }
 
+    /**
+     * The panel the guest draws, from the identity the firmware's preparation wrote
+     * (kernel/identity.cpp), or null where there is none or it is the default's.
+     */
+    private static int[] panel(File home) {
+        int w = 0, h = 0;
+        for (String line : Kernel.lines(new File(home, "root/System/Library/Caches/idroid/identity"))) {
+            try {
+                if (line.startsWith("panel_width=")) w = Integer.parseInt(line.substring(12).trim());
+                else if (line.startsWith("panel_height=")) h = Integer.parseInt(line.substring(13).trim());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return w > 0 && h > 0 ? new int[]{w, h} : null;
+    }
+
+    /** The probe's own log, kept short enough to read and paste from the setup screen. */
+    static String probeDetail(Context c, Probe outcome) {
+        StringBuilder detail = new StringBuilder();
+        // NO_HOST did not run the host or replace a log left by an earlier probe.
+        if (outcome != Probe.NO_HOST) {
+            File log = new File(Kernel.home(c), "gpu-probe.log");
+            try (RandomAccessFile r = new RandomAccessFile(log, "r")) {
+                byte[] b = new byte[(int) Math.min(r.length(), 65536)];
+                r.readFully(b);
+                for (String line : new String(b, java.nio.charset.StandardCharsets.UTF_8).split("\n")) {
+                    line = line.trim();
+                    if (!line.contains("the device is below the runtime floor: it lacks")
+                            && !line.contains("the device is below the runtime's floor: it lacks")
+                            && !line.startsWith("gpu-host:")) continue;
+                    int limit = Math.min(1024, 4096 - detail.length() - (detail.length() > 0 ? 1 : 0));
+                    if (limit < 2) break;
+                    if (detail.length() > 0) detail.append('\n');
+                    detail.append(line.length() > limit ? line.substring(0, limit - 1) + "…" : line);
+                    if (detail.length() >= 4096) break;
+                }
+            } catch (IOException e) {
+                // A missing or unreadable log is a finding too, not another probe.
+            }
+        }
+        return outcome.name() + "\n" + (detail.length() == 0
+                ? c.getString(R.string.gpu_detail_missing) : detail.toString());
+    }
+
     /** What scripts/boot-gpu.sh gives ikernel, and why, is said there. */
-    private static List<String> options(Context c) {
+    private static List<String> options(Context c, File home) {
         List<String> o = new ArrayList<>();
-        Collections.addAll(o, "--gpu", SOCKET, "--gpu-not", "cameracaptured",
-                "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
+        Collections.addAll(o, "--gpu", SOCKET);
+        File cameraProvider = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
+        if (!cameraProvider.isFile())
+            Collections.addAll(o, "--gpu-not", "cameracaptured");
+        Collections.addAll(o, "--guest-env", "CA_DISABLE_PRECOMPILED_PIPELINES=1",
                 "--guest-env", "CA_DISABLE_COMPRESSED_CG_IMAGES=1",
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
@@ -253,13 +331,15 @@ final class Gpu {
         return o;
     }
 
-    /** The bundle's files out of the package into `to`, where they differ. */
-    private static void installBundle(Context c, File to) throws IOException {
+    /** The bundle's files (those under `from` in the package) into `to`, where they differ; false where the package has none. */
+    private static boolean installBundle(Context c, String from, File to) throws IOException {
+        boolean any = false;
         try (ZipFile apk = new ZipFile(c.getApplicationInfo().sourceDir)) {
             for (Enumeration<? extends ZipEntry> all = apk.entries(); all.hasMoreElements(); ) {
                 ZipEntry e = all.nextElement();
-                if (e.isDirectory() || !e.getName().startsWith(BUNDLE)) continue;
-                File f = new File(to, e.getName().substring(BUNDLE.length()));
+                if (e.isDirectory() || !e.getName().startsWith(from)) continue;
+                any = true;
+                File f = new File(to, e.getName().substring(from.length()));
                 if (!f.getCanonicalPath().startsWith(to.getCanonicalPath() + File.separator)) continue;
                 f.getParentFile().mkdirs();
                 try (InputStream in = apk.getInputStream(e)) {
@@ -274,6 +354,7 @@ final class Gpu {
                 }
             }
         }
+        return any;
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

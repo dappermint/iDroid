@@ -1,11 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-
-# Builds the guest camera components (guest/camera, arm64e, iOS SDK):
-# - build/guest-camera/iDroidCamera.appex (CMIOExtension + --self-test CLI)
-# - build/guest-camera/MediaCapture/ISP.mediacapture (native cameracaptured ISP plugin)
-set -e
+set -eu
 cd "$(dirname "$0")/.."
+out=build/camera/ISP.mediacapture
+mkdir -p build/camera
+# cameracaptured loads Core Media, CMCapture and CMCaptureDevice before the ISP factory.
+xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=16.0 -O2 \
+    -dynamiclib -Wl,-not_for_dyld_shared_cache -fno-objc-arc -fno-objc-msgsend-selector-stubs -framework Foundation -framework CoreMedia -framework CoreVideo \
+    -framework Accelerate -framework CoreFoundation -framework VideoToolbox -Wl,-U,_BWCMSampleBufferCreateCopyWithNewPixelBuffer \
+    -Wl,-U,_CMBaseObjectGetDerivedStorage,-U,_CMDerivedObjectCreate \
+    -Wl,-U,_FigCaptureDeviceGetClassID,-U,_FigCaptureStreamGetClassID \
+    -Wl,-install_name,/System/Library/MediaCapture/ISP.mediacapture \
+    guest/camera/provider.m guest/camera/preview-layer.m -o "$out"
+codesign -fs - "$out"
+
 O=build/guest-camera/iDroidCamera.appex
 M=build/guest-camera/MediaCapture
 rm -rf "$O" "$M" && mkdir -p "$O" "$M"

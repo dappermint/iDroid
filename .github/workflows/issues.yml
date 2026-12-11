@@ -3,6 +3,10 @@
 # comment of its author's, take the label off; an issue still without them after a week is
 # closed. The project's own people are not asked. Only gh and jq, which the runner has.
 #
+# Comments are read by the hourly sweep, not as they are written: issue_comment cannot tell
+# an issue from a pull request, and would start a run (skipped) for every comment on either.
+# Logs edited into the issue itself take the label off at once.
+#
 # Logs count as given when the text links an uploaded file (github.com/user-attachments/files/
 # or /<repo>/files/), a .zip, or a gist.
 name: Issues
@@ -10,10 +14,8 @@ name: Issues
 on:
   issues:
     types: [opened, edited]
-  issue_comment:
-    types: [created, edited]
   schedule:
-    - cron: '17 3 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -34,31 +36,25 @@ jobs:
       github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' &&
       !github.event.issue.pull_request &&
       contains(github.event.issue.labels.*.name, 'bug') &&
-      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association) &&
-      (github.event_name == 'issues' || github.event.comment.user.login == github.event.issue.user.login)
+      !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
     runs-on: ubuntu-latest
     steps:
       - name: Logs given?
         env:
           NUMBER: ${{ github.event.issue.number }}
-          EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           HAS_LABEL: ${{ contains(github.event.issue.labels.*.name, 'needs-logs') }}
         run: |
           # The text is read from the event's file, never put into the script.
-          if [ "$EVENT" = issues ]; then
-            text=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
-          else
-            text=$(jq -r '.comment.body // ""' "$GITHUB_EVENT_PATH")
-          fi
+          text=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH")
           if grep -qiE "$LOGS" <<<"$text"; then
             if [ "$HAS_LABEL" = true ]; then
               gh issue edit "$NUMBER" --remove-label "$LABEL"
             fi
             exit 0
           fi
-          # Only a new report is asked; an edit or a comment without logs changes nothing.
-          [ "$EVENT" = issues ] && [ "$ACTION" = opened ] || exit 0
+          # Only a new report is asked; an edit without logs changes nothing.
+          [ "$ACTION" = opened ] || exit 0
           gh label create "$LABEL" --color FBCA04 \
             --description "A bug report waiting for its logs" 2>/dev/null || true
           gh issue edit "$NUMBER" --add-label "$LABEL"
@@ -72,12 +68,25 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - name: Close reports a week without logs
+      - name: Logs given in a comment, or a week without them
         run: |
           cutoff=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
-          gh issue list --state open --label "$LABEL" --limit 200 --json number,updatedAt \
-            --jq ".[] | select(.updatedAt < \"$cutoff\") | .number" |
-          while read -r n; do
-            gh issue close "$n" --reason "not planned" --comment \
-              "Closed after a week without logs. It can be reopened with them (Settings → Share logs)."
+          # jq reads the texts and prints only "logs N" or "stale N": nothing of them reaches
+          # the script. Logs count in the issue or in a comment of its author's.
+          gh issue list --state open --label "$LABEL" --limit 200 \
+            --json number,updatedAt,body,author,comments |
+          jq -r --arg re "$LOGS" --arg cutoff "$cutoff" '
+            .[] | .author.login as $author
+            | if [.body // "", (.comments[] | select(.author.login == $author) | .body // "")]
+                 | any(test($re; "i"))
+              then "logs \(.number)"
+              elif .updatedAt < $cutoff then "stale \(.number)"
+              else empty end' |
+          while read -r what n; do
+            if [ "$what" = logs ]; then
+              gh issue edit "$n" --remove-label "$LABEL"
+            else
+              gh issue close "$n" --reason "not planned" --comment \
+                "Closed after a week without logs. It can be reopened with them (Settings → Share logs)."
+            fi
           done

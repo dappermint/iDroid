@@ -84,6 +84,7 @@ class DisplayOut {
       if (relay_pid_ > 0) kill(relay_pid_, SIGTERM);
     }
     stop_cv_.notify_all();
+    image_released_.notify_all();
     if (link_thread_.joinable() && link_thread_.get_id() != std::this_thread::get_id())
       link_thread_.join();
   }
@@ -96,18 +97,6 @@ class DisplayOut {
   bool showing() {
     std::lock_guard<std::mutex> hold(lock_);
     return link_ >= 0 && showing_;
-  }
-
-  // How many pictures the library has drawn into the window so far.
-  uint64_t drawn() {
-    std::lock_guard<std::mutex> hold(lock_);
-    return drawn_;
-  }
-
-  // Waits until more than `before` are, `ms` at most: whether one came.
-  bool wait_drawn(uint64_t before, int ms) {
-    std::unique_lock<std::mutex> hold(lock_);
-    return drawn_changed_.wait_for(hold, std::chrono::milliseconds(ms), [&] { return drawn_ > before; });
   }
 
   // A second's count, for the log: frames sent, and since the start.
@@ -127,23 +116,20 @@ class DisplayOut {
 
   // The reader's thread: a frame the library presented.
   void image_available() {
-    std::lock_guard<std::mutex> hold(lock_);
+    std::unique_lock<std::mutex> hold(lock_);
+    if (held_.size() == kImages) {
+      // SurfaceFlinger may still be scanning out the oldest image.
+      ++waited_;
+      image_released_.wait(hold, [&] { return stop_ || held_.size() < kImages; });
+    }
+    if (stop_) return;
     AImage* image = nullptr;
     int fence = -1;
     media_status_t r = AImageReader_acquireNextImageAsync(reader_, &image, &fence);
-    if (r == AMEDIA_IMGREADER_MAX_IMAGES_ACQUIRED && !held_.empty()) {
-      // The app holds every image: the oldest goes back, whatever shows it.
-      AImage_delete(held_.begin()->second);
-      held_.erase(held_.begin());
-      ++forced_;
-      r = AImageReader_acquireNextImageAsync(reader_, &image, &fence);
-    }
     if (r != AMEDIA_OK || !image) {
       if (++failures_ <= 5) say_("the display: no image of a presented frame (%d)", r);
       return;
     }
-    ++drawn_;
-    drawn_changed_.notify_all();
     AHardwareBuffer* buffer = nullptr;
     if (link_ < 0 || !showing_ || AImage_getHardwareBuffer(image, &buffer) != AMEDIA_OK || !buffer) {
       if (fence >= 0) close(fence);
@@ -194,16 +180,17 @@ class DisplayOut {
     const double t = now();
     if (!since_) since_ = t;
     if (t - since_ >= 1.0) {
-      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u taken "
-          "back, %zu held)",
-          frames_, t - since_, presented_, released_, dropped_, forced_, held_.size());
-      since_ = t, frames_ = presented_ = released_ = dropped_ = forced_ = 0;
+      say_("the display: %u frames to the app in %.2f s (%u presents asked, %u released, %u dropped, %u waits "
+          "for release, %zu held)",
+          frames_, t - since_, presented_, released_, dropped_, waited_, held_.size());
+      since_ = t, frames_ = presented_ = released_ = dropped_ = waited_ = 0;
     }
   }
 
   void forget_link() {  // lock_ held
     for (auto& [seq, image] : held_) AImage_delete(image);
     held_.clear();
+    image_released_.notify_one();
     sent_.clear();
     showing_ = false;
   }
@@ -273,6 +260,7 @@ class DisplayOut {
       if (to_delete) {
         if (delete_fence >= 0) AImage_deleteAsync(to_delete, delete_fence);
         else AImage_delete(to_delete);
+        image_released_.notify_one();
       }
       if (release_fence >= 0) close(release_fence);
     }
@@ -407,16 +395,15 @@ class DisplayOut {
   std::thread link_thread_;
 
   std::mutex lock_;  // all below
-  std::condition_variable drawn_changed_;
+  std::condition_variable image_released_;
   std::condition_variable stop_cv_;
   bool stop_ = false;
   pid_t relay_pid_ = -1;
-  uint64_t drawn_ = 0;  // images the library queued
   int link_ = -1;
   bool showing_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows
   std::map<uint32_t, AImage*> held_;  // the frames the app has, by sequence
   uint32_t seq_ = 0;
   double since_ = 0;
-  uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, forced_ = 0, failures_ = 0;
+  uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
 };

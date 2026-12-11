@@ -1,0 +1,11 @@
+file of half the mapping: r=0
+mappings: 1 1
+read the source past the end: signal 10
+copy of the whole mapping: kr=0
+read the copy's first half: exit 0
+read the copy past the end: signal 10
+write the copy past the end: signal 10
+file grown to the whole: r=0
+read the source's second half now: exit 0
+read the copy's second half now: exit 0
+end: reached

@@ -7,16 +7,20 @@
   tools/panel.py shot out.png              # the current frame
   tools/panel.py tap 0.5 0.5               # coordinates are 0..1 across the panel
   tools/panel.py swipe 0.5 0.98 0.5 0.4 [seconds]
-  tools/panel.py key power|volup|voldown   # press and release a button
+  tools/panel.py key power|volup|voldown|home   # press and release a button (home: a watch's crown)
+  tools/panel.py crown 200                 # turn a watch's Digital Crown (negative: the other way)
   tools/panel.py wake                      # press the side button if the panel is off
   tools/panel.py watch DIR [seconds]       # saves every frame received meanwhile
   tools/panel.py rec swipe ... save DIR 5  # every 5th frame presented during the actions
   tools/panel.py listen out.wav [seconds]  # the speaker (the audio link, port 27043), for 5 s
 
+IDROID_PANEL_PORT names another port than 27042 (a second system's panel link).
+
 Several commands can follow each other: `swipe ... shot after.png` (a shot after an
 action waits a moment for the screen to settle). `listen` stands alone: the speaker has
 its own socket (`adb forward tcp:27043 tcp:27043`), served once the audio server is up.
 """
+import os
 import socket
 import struct
 import sys
@@ -25,6 +29,8 @@ import time
 import zlib
 
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
+WHEEL = 0x52434449
+SENSOR_RATE = 0x52534449
 AUDIO = 0x55414449
 
 
@@ -39,8 +45,11 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on)."""
+    """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
+    sensors to send samples of) are passed over."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
+    while magic == SENSOR_RATE:
+        magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)
     assert magic == FRAME, hex(magic)
@@ -54,6 +63,7 @@ class Frames(threading.Thread):
         super().__init__(daemon=True)
         self.sock, self.cond = sock, threading.Condition()
         self.last, self.count, self.at, self.keep, self.on = None, 0, 0.0, None, None
+        self.closed = False
 
     def run(self):
         try:
@@ -68,15 +78,20 @@ class Frames(threading.Thread):
                             self.keep.append(f)
                     self.cond.notify_all()
         except (EOFError, OSError):
+            pass
+        finally:
             with self.cond:
+                self.closed = True
                 self.cond.notify_all()
 
     def settled(self, quiet):
         """The newest frame once none has arrived for `quiet` seconds, or after twice that
         if the screen keeps animating."""
         with self.cond:
-            while self.last is None:
+            while self.last is None and not self.closed:
                 self.cond.wait()
+            if self.last is None:
+                raise EOFError("panel link closed")
             end = time.time() + 2 * quiet
             while time.time() - self.at < quiet and time.time() < end:
                 self.cond.wait(min(quiet - (time.time() - self.at), end - time.time()) + 0.01)
@@ -149,7 +164,7 @@ def main(argv):
     if argv[:1] == ["listen"] and len(argv) >= 2:
         listen(argv[1], float(argv[2]) if len(argv) > 2 else 5)
         return
-    s = socket.create_connection(("127.0.0.1", 27042))
+    s = socket.create_connection(("127.0.0.1", int(os.environ.get("IDROID_PANEL_PORT", "27042"))))
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frames = Frames(s)
     frames.start()
@@ -158,7 +173,10 @@ def main(argv):
     while i < len(argv):
         cmd = argv[i]
         if cmd == "shot":
-            w, h, seq, px = frames.settled(1.5 if acted else 0.3)
+            try:
+                w, h, seq, px = frames.settled(1.5 if acted else 0.3)
+            except EOFError as e:
+                sys.exit(e)
             write_png(argv[i + 1], w, h, px)
             print(f"{argv[i + 1]}: frame {seq}, {w}x{h} ({frames.count} received), panel {'on' if frames.on else 'off'}")
             i += 2
@@ -185,9 +203,11 @@ def main(argv):
             acted = True
         elif cmd == "wake":  # the side button, if the panel is off
             with frames.cond:
-                while frames.on is None:
+                while frames.on is None and not frames.closed:
                     frames.cond.wait()
                 on = frames.on
+            if on is None:
+                sys.exit("panel link closed")
             if not on:
                 for down in (1, 0):
                     s.sendall(struct.pack("<5I", KEY, 0x0C, 0x30, down, 0))
@@ -201,6 +221,13 @@ def main(argv):
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 1, 0))
             time.sleep(0.08)
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 0, 0))
+            acted = True
+            i += 2
+        elif cmd == "crown":  # a watch's Digital Crown, turned: so far in all, in small steps
+            total, steps = float(argv[i + 1]), 20
+            for _ in range(steps):
+                s.sendall(struct.pack("<If3I", WHEEL, total / steps, 0, 0, 0))
+                time.sleep(0.02)
             acted = True
             i += 2
         elif cmd == "watch":

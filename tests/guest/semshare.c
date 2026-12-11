@@ -20,7 +20,7 @@ static void* wait_for_destroy(void* arg) {
 
 int main(void) {
   semaphore_t sem;
-  if (semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, -1) != KERN_INVALID_VALUE) return 1;
+  if (semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, -1) != KERN_INVALID_ARGUMENT) return 1;
   if (semaphore_create(mach_task_self(), &sem, SYNC_POLICY_FIFO, 0) ||
       task_set_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, sem)) return 1;
   pid_t child = fork();

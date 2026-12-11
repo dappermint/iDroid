@@ -127,6 +127,13 @@ struct Port {
   bool hook_posted;           // it is in that task's ring, not yet taken out by the watcher
   uint64_t deadline;
   bool armed;
+  // An eventlink's end (kobj_data: its count): the other end; how a thread is associated
+  // with this one (kEventlink*: ipc.h), and the association's generation, which each
+  // disassociation moves on; and whether a wait is pending on it.
+  uint32_t el_peer, el_peer_gen;
+  uint8_t el_assoc;
+  uint32_t el_assoc_gen;
+  bool el_waiting;
   NotifyRef pd_notify;  // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
   int32_t owner_task;  // kernel objects that are a task's (its threads, its semaphores): that
                        // task; they end with it. -1: none
@@ -628,7 +635,28 @@ bool handle_object(mig::Kobj k) {
   return k == mig::Kobj::kIoObject || k == mig::Kobj::kIoIterator || k == mig::Kobj::kIoConnect ||
          k == mig::Kobj::kIoInterest ||
          k == mig::Kobj::kIoMain || k == mig::Kobj::kMemEntry || k == mig::Kobj::kIoSurface ||
-         k == mig::Kobj::kVoucher;
+         k == mig::Kobj::kVoucher || k == mig::Kobj::kEventlink || k == mig::Kobj::kTaskIdentityToken;
+}
+
+// The other end of eventlink end `p`, while it is alive.
+Port* eventlink_peer(const Port& p) {
+  Port& q = g->ports[p.el_peer];
+  return p.el_peer && q.used && q.alive && q.gen == p.el_peer_gen && q.kind == Kind::kKobj &&
+                 q.kobj == mig::Kobj::kEventlink
+             ? &q
+             : nullptr;
+}
+
+// Ends the eventlink `p` is an end of, as XNU's ipc_eventlink_destroy does: both ends stay
+// ports (their names good until their own rights go), but no longer link, and their waiters
+// return KERN_TERMINATED, as every later wait and signal does.
+void eventlink_end(Port& p) {
+  if (Port* q = eventlink_peer(p)) {
+    q->el_peer = 0;
+    wake(static_cast<uint32_t>(q - g->ports));
+  }
+  p.el_peer = 0;
+  wake(static_cast<uint32_t>(&p - g->ports));
 }
 
 void drop_send(uint32_t id) {
@@ -658,6 +686,8 @@ void drop_send(uint32_t id) {
         drop_send(wake);
         drop_send(p.interest_service);
       }
+      // An end nobody holds ends the eventlink: the other end's waiter returns, terminated.
+      if (p.kobj == mig::Kobj::kEventlink && p.alive) eventlink_end(p);
       kill_port(id);
     }
   }
@@ -856,12 +886,11 @@ void kill_port(uint32_t id, bool wake_self) {
     if (e.dn_notify) {
       NotifyRef dn = e.dn_notify;
       e.dn_notify = {};
-      if (notify_alive(dn)) {
-        // The notification holds a reference of its own on the dead name (XNU's
-        // ipc_right_check): its receiver deallocates the name once for it.
-        e.dead_urefs++;
-        notify(dn, 72 /*MACH_NOTIFY_DEAD_NAME*/, name_of(idx));
-      }
+      // The notification holds a reference of its own on the dead name: its receiver
+      // deallocates the name once for it. The reference is there even when the port the
+      // notification would go to died first (tests/abi/deadname.c).
+      e.dead_urefs++;
+      if (notify_alive(dn)) notify(dn, 72 /*MACH_NOTIFY_DEAD_NAME*/, name_of(idx));
     }
   };
   auto kill_in_task = [&](uint32_t t) {
@@ -1590,21 +1619,13 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
 bool g_watch_started = false;
 ReadyHook g_hook = nullptr;
 
-uint64_t now_abs() {
-  uint64_t t;
-  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-  uint64_t off;
-  memcpy(&off, reinterpret_cast<void*>(vm::kCommpage + 0x88), 8);
-  return t + off;
-}
-
 void* timer_main(void*) {
   while (true) {
     uint32_t seq = g_timer_seq.load();
     uint64_t next = UINT64_MAX;
     {
       IpcHold h;
-      uint64_t now = now_abs();
+      uint64_t now = commpage::absolute_time();
       if (g_timers_all) {
         for (uint32_t id = 1; id < g->port_hi; ++id) timer_look(id, now, &next);
       } else {
@@ -1616,8 +1637,8 @@ void* timer_main(void*) {
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
-      uint64_t now = now_abs();
-      uint64_t ns = next > now ? (next - now) * commpage::g_timebase_numer / commpage::g_timebase_denom : 0;
+      uint64_t now = commpage::absolute_time();
+      uint64_t ns = next > now ? (next - now) * commpage::kTimebaseNumer / commpage::kTimebaseDenom : 0;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -1844,10 +1865,10 @@ int32_t pid_of_task(int t) {
   return g->tasks[t].pid;
 }
 
-uint32_t task_port_name(int t) {
+uint32_t task_port_name(int t, int32_t pid) {
   // A send right to task t's task port in this task's space.
   IpcHold h;
-  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used) return 0;
+  if (t < 0 || t >= kMaxTasks || !g->tasks[t].used || (pid >= 0 && g->tasks[t].pid != pid)) return 0;
   uint32_t id = g->tasks[t].task_port;
   g->ports[id].srights++;
   return insert(id, R_SEND);
@@ -1985,6 +2006,16 @@ static Port* semaphore_port(uint32_t name) {
   return p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kSemaphore ? &p : nullptr;
 }
 
+// What a name that is no semaphore is refused with (tests/abi/semaphore.c): no such name,
+// or a dead one, is KERN_INVALID_NAME; a name without a send right (a receive right
+// alone, a port set) KERN_INVALID_RIGHT; a send right to something else
+// KERN_INVALID_CAPABILITY.
+static uint64_t not_a_semaphore(uint32_t name) {
+  Entry* e = entry(name);
+  if (!e || e->port == kDead || e->dead_urefs) return 15;
+  return e->send_urefs ? 20 : 17;
+}
+
 uint64_t semaphore_destroy(uint32_t name) {
   IpcHold h;
   Port* p = semaphore_port(name);
@@ -1999,7 +2030,7 @@ uint64_t semaphore_destroy(uint32_t name) {
 uint64_t semaphore_signal(uint32_t name, bool all) {
   IpcHold h;
   Port* p = semaphore_port(name);
-  if (!p) return 15;  // KERN_INVALID_NAME
+  if (!p) return not_a_semaphore(name);
   if (all) {
     // Advance the broadcast generation (seqno is unused on kobject ports) so all current
     // waiters wake without leaving excess count behind for future waiters.
@@ -2032,7 +2063,7 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     {
       IpcHold h;
       p = semaphore_port(name);
-      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : 15 /*KERN_INVALID_NAME*/;
+      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
       if (waited && p->seqno != gen) return 0;
       if (p->kobj_data) {
         --p->kobj_data;
@@ -2049,6 +2080,141 @@ uint64_t semaphore_wait(uint32_t name, int64_t timeout_ns) {
     shm::wait(&p->seq, seq, left);
     p->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
+}
+
+// Eventlinks (os_eventlink: the real-time threads of Core Audio's out-of-process converters):
+// two ends, each a port with a count. Signaling one end counts on the other and wakes the
+// thread waiting there; a wait returns once its end's count is past the one the caller has.
+// The ends usually live in two processes, so the counts are on the shared ports.
+void eventlink_create(uint32_t names[2]) {
+  IpcHold h;
+  uint32_t ids[2] = {alloc_port(Kind::kKobj), alloc_port(Kind::kKobj)};
+  for (int k = 0; k < 2; ++k) {
+    Port& p = g->ports[ids[k]];
+    p.kobj = mig::Kobj::kEventlink;
+    p.kobj_data = 0;
+    p.srights = 1;
+    p.el_peer = ids[1 - k];
+  }
+  for (int k = 0; k < 2; ++k) {
+    g->ports[ids[k]].el_peer_gen = g->ports[ids[1 - k]].gen;
+    names[k] = insert(ids[k], R_SEND);
+  }
+}
+
+static Port* eventlink_port(uint32_t name) {
+  Entry* e = entry(name);
+  if (!e || !e->send_urefs || e->port == kDead) return nullptr;
+  Port& p = g->ports[e->port];
+  return p.used && p.alive && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kEventlink ? &p : nullptr;
+}
+
+// mach_eventlink_destroy consumes the send right it is called with, as on XNU (libdispatch
+// adds a reference for it before the call, and drops its own afterwards).
+uint64_t eventlink_destroy(uint32_t name) {
+  IpcHold h;
+  Port* p = eventlink_port(name);
+  if (!p) return not_a_semaphore(name);
+  eventlink_end(*p);
+  Entry* e = entry(name);
+  const uint32_t id = e->port;
+  --e->send_urefs;
+  if (!e->send_urefs && !e->recv && !e->sonce && !e->pset) free_name(name);
+  drop_send(id);
+  return 0;
+}
+
+uint64_t eventlink_associate(uint32_t name, uint8_t mode) {
+  IpcHold h;
+  Port* p = eventlink_port(name);
+  if (!p) return not_a_semaphore(name);
+  if (!p->el_peer) return 37;  // KERN_TERMINATED
+  if (mode != kEventlinkNoThread) {
+    if (p->el_assoc != kEventlinkNoThread) return 13;  // KERN_NAME_EXISTS
+    p->el_assoc = mode;
+    return 0;
+  }
+  if (p->el_assoc == kEventlinkNoThread) return 4;  // KERN_INVALID_ARGUMENT
+  p->el_assoc = kEventlinkNoThread;
+  ++p->el_assoc_gen;
+  wake(static_cast<uint32_t>(p - g->ports));  // its waiter ends, terminated
+  return 0;
+}
+
+uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t timeout_ns) {
+  auto now = [] {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<int64_t>(t.tv_sec) * 1000000000ll + t.tv_nsec;
+  };
+  int64_t deadline = 0;
+  if (timeout_ns > 0) {
+    int64_t t = now();
+    deadline = timeout_ns > INT64_MAX - t ? INT64_MAX : t + timeout_ns;
+  }
+  // A wait needs a thread associated with the end (associate-on-wait takes one waiter at a
+  // time), and ends, terminated, when the eventlink ends or the end is disassociated, even
+  // if it is associated again before the waiter runs. Timed out, it gives back the count
+  // the end had when it began.
+  bool waited = false, claimed = false;
+  uint32_t gen = 0;
+  uint64_t observed = 0;
+  while (true) {
+    Port* p;
+    uint32_t seq;
+    int64_t left = -1;
+    {
+      IpcHold h;
+      p = eventlink_port(name);
+      if (!p) return waited ? 37 /*KERN_TERMINATED*/ : not_a_semaphore(name);
+      auto done = [&](uint64_t kr) {
+        if (claimed) p->el_waiting = false;
+        return kr;
+      };
+      if (!p->el_peer) return done(37);  // the eventlink ended
+      if (!waited) {
+        if (p->el_assoc == kEventlinkNoThread) return 4;  // KERN_INVALID_ARGUMENT
+        if (p->el_assoc == kEventlinkOnWait) {
+          if (p->el_waiting) return 4;
+          p->el_waiting = claimed = true;
+        }
+        gen = p->el_assoc_gen;
+        if (signal) {
+          Port* q = eventlink_peer(*p);
+          if (!q) return done(37);
+          q->kobj_data++;
+          wake(static_cast<uint32_t>(q - g->ports));
+        }
+        observed = p->kobj_data;
+      } else if (p->el_assoc_gen != gen) {
+        return done(37);  // disassociated while waiting
+      }
+      if (p->kobj_data > *count) {
+        *count = p->kobj_data;
+        return done(0);
+      }
+      if (timeout_ns == 0 || (timeout_ns > 0 && (left = deadline - now()) <= 0)) {
+        *count = observed;
+        return done(49);  // KERN_OPERATION_TIMED_OUT
+      }
+      waited = true;
+      seq = p->seq.load(std::memory_order_relaxed);
+      p->waiters.fetch_add(1, std::memory_order_relaxed);
+    }
+    shm::wait(&p->seq, seq, left);
+    p->waiters.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+uint64_t eventlink_signal(uint32_t name) {
+  IpcHold h;
+  Port* p = eventlink_port(name);
+  if (!p) return not_a_semaphore(name);
+  Port* q = eventlink_peer(*p);
+  if (!q) return 37;
+  q->kobj_data++;
+  wake(static_cast<uint32_t>(q - g->ports));
+  return 0;
 }
 
 uint32_t port_allocate(uint32_t right) {
@@ -2265,10 +2431,11 @@ int port_insert_member(uint32_t name, uint32_t pset) {
   IpcHold h;
   Entry* e = entry(name);
   Entry* s = entry(pset);
-  if (!e || !s || !s->pset || !e->recv) return 15;
+  if (!e || !s) return 15;                // KERN_INVALID_NAME
+  if (!s->pset || !e->recv) return 17;    // KERN_INVALID_RIGHT
   Port& set = g->ports[s->port];
   Port& p = g->ports[e->port];
-  if (in_set(p, s->port)) return 0;
+  if (in_set(p, s->port)) return 11;      // KERN_ALREADY_IN_SET
   list_add(set.members, set.nmembers, set.cap_members, e->port);
   list_add(p.sets, p.nsets, p.cap_sets, s->port);
   if (p.head) wake(s->port, true);
@@ -2370,6 +2537,11 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
         e->port_gen = 0;
       }
       if (e->dead_urefs || e->port == kDead) {
+        // Only a send-possible request takes a name that is dead already, and is answered
+        // at once; a dead-name request for one is refused, whatever `sync`
+        // (tests/abi/deadname.c).
+        // Taking a request back (no port given) finds none there and is no error.
+        if (msgid == 72 && notify_name) return fail(4);  // KERN_INVALID_ARGUMENT
         if (nref) {
           e->dead_urefs++;  // the notification's own reference, as when the port dies later
           notify(nref, 72, name);
@@ -2417,7 +2589,7 @@ int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t c
     switch (flavor) {
       case 1: out[0] = 1024; break;
       case 2:
-        out[0] = static_cast<int32_t>(p.nsets);  // mps_pset: how many sets contain it
+        out[0] = p.nsets > 0;  // mps_pset: whether a set contains it, not how many
         out[1] = static_cast<int32_t>(p.seqno);
         out[2] = static_cast<int32_t>(p.mscount); out[3] = 1024; out[4] = static_cast<int32_t>(p.count);
         out[6] = p.srights > 0; out[8] = static_cast<bool>(p.ns_notify); n = 10; break;
@@ -2638,7 +2810,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
-      uint8_t reply[4096];
+      uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
       uint32_t rsize = 0;
       uint64_t reply_notifier = 0;
       mig::serve(c, kind, rq, reply, sizeof reply, &rsize, &reply_notifier);

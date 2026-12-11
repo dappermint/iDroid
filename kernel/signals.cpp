@@ -24,6 +24,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "commpage.h"
 #include "isa_compat.h"
 #include "kevent.h"
 #include "loader.h"
@@ -311,10 +312,11 @@ ThreadHost* thread_prepare() {
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
-  // with them cannot run the cache with its keys on, which needs Linux 5.13 to turn off.
+  // with them cannot run the cache with its keys on, which needs the key-control prctl
+  // (Linux 5.13, or a backport such as Android 5.10 GKI) to turn off.
   if (prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 0xf, 0, 0, 0) != 0 && (getauxval(AT_HWCAP) & HWCAP_PACA))
     fatal("the processor has pointer authentication, and its keys cannot be turned off "
-          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later)");
+          "(PR_PAC_SET_ENABLED_KEYS needs Linux 5.13 or later, or a kernel with the backport)");
   return th;
 }
 
@@ -504,9 +506,9 @@ bool emulate_sysreg(ucontext_t* uc) {
     case 0xF78D:  // S3_6_C15_C1_5: SPRR/TPRO permission (JIT write protect): no-op
     case 0xDE85:  // S3_3_C13_C0_5: TPIDR2_EL0 (SME) when the host lacks it
       break;
-    case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0 -> CNTVCT
+    case 0xE7D6:  // S3_4_C15_C10_6: ACNTPCT_EL0
     case 0xE7D5:  // S3_4_C15_C10_5
-      asm volatile("isb; mrs %0, cntvct_el0" : "=r"(value));
+      value = commpage::absolute_time() - *reinterpret_cast<const uint64_t*>(vm::kCommpage + 0x88);
       break;
     default:
       return false;
@@ -591,6 +593,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   if (sig == SIGSEGV && si->si_code == SEGV_ACCERR &&
       pc != reinterpret_cast<uint64_t>(si->si_addr) &&
       memobj::on_write_fault(reinterpret_cast<uint64_t>(si->si_addr))) return;
+  // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+  if ((sig == SIGSEGV || sig == SIGBUS) &&
+      pc >= reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_lo) &&
+      pc < reinterpret_cast<uint64_t>(idroid_guest_cas32_fault_hi)) {
+    uc->uc_mcontext.pc = reinterpret_cast<uint64_t>(idroid_guest_cas32_recover);
+    return;
+  }
   if (!vm::in_guest(pc)) {
     // A fault in the kernel itself: report and die with the default action.
     logf("ikernel: host fault signal %d pc %#llx lr %#llx addr %#llx (%s)", sig, (unsigned long long)pc,

@@ -223,8 +223,8 @@ func TestPruneLaunchdCache(t *testing.T) {
 	if _, ok := appex["/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex"]; !ok {
 		t.Fatalf("default MercuryPosterExtension was unexpectedly removed")
 	}
-	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; ok {
-		t.Fatalf("disabled PhotosPosterProvider was not removed from AppExtensions")
+	if _, ok := appex["/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex"]; !ok {
+		t.Fatalf("PhotosPosterProvider was removed from AppExtensions: a chosen poster needs its extension")
 	}
 	lds := got["LaunchDaemons"].(map[string]any)
 

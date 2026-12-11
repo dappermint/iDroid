@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"os"
@@ -71,6 +72,16 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 		"HSA2UpgradeMiniBuddy3Ran": true, "PaymentMiniBuddy4Ran": true, "Language": "en-US", "Locale": "en_US"}); err != nil {
 		return err
 	}
+	// A watch's setup is pairing with a phone, which there is none of here. ForceNoBuddy in
+	// com.apple.nanobuddy is the firmware's own switch for it ("PSSetupAssistantNeedsToRun
+	// is NO due to ForceNoBuddy", and the same for NanoRegistry's wish to pair and for the
+	// paired sync): Carousel goes to the watch face.
+	if isWatch(root) {
+		if err := writePlist(filepath.Join(v, "mobile/Library/Preferences/com.apple.nanobuddy.plist"), map[string]any{
+			"ForceNoBuddy": true, "SetupDone": true}); err != nil {
+			return err
+		}
+	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
 	// SpringBoard's SBDontLockEver the boot ends at the Home Screen, the screen stays on (no
 	// auto-lock) and the side button does not lock. Set as a managed preference of the user
@@ -107,7 +118,7 @@ func prepareData(root, ikernel string, lockscreen bool) error {
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"))
+	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -266,34 +277,43 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string) error {
+func disableDaemons(dir string, watch bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, "disabled.plist")
 	disabled := map[string]any{}
+	var old []byte
 	if b, err := os.ReadFile(path); err == nil {
+		old = b
 		if _, err := plist.Unmarshal(b, &disabled); err != nil || disabled == nil {
 			disabled = map[string]any{}
 		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	for _, label := range launchdDisabledLabels {
-		disabled[label] = true
-	}
+	// What an earlier prune disabled, back on; then this device's, which a watch keeps of them.
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
+	}
+	for _, label := range disabledLabels(watch) {
+		disabled[label] = true
 	}
 	b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
+	migrated := filepath.Join(dir, "disabled.migrated")
+	// `fwprep job` runs before every boot: a current root is left as it is.
+	if old != nil && bytes.Equal(old, b) {
+		if _, err := os.Stat(migrated); err == nil {
+			return nil
+		}
+	}
+	if err := writeFileAtomic(path, b); err != nil {
 		return err
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		return err
-	}
-	return touch(filepath.Join(dir, "disabled.migrated"))
+	return touch(migrated)
 }
 
 // touch makes an empty file where there is none, and gives it the time now.

@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# Builds the guest test programs (arm64e, iOS SDK) into build/guest.
+# Builds the guest test programs (arm64e, iOS SDK) into build/guest, and the ABI tests for
+# the Mac as well (below).
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p build/guest
@@ -24,5 +25,14 @@ for src in tests/guest/*.c tests/guest/*.m; do
   esac
   xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g \
     -fobjc-arc -framework Foundation -framework IOKit $extra -lsqlite3 "$src" -o "build/guest/$name"
+done
+# The ABI tests (tests/abi), each built twice from the one source: for iOS, as abi-NAME beside
+# the others, to run under ikernel; and for this Mac itself (build/abi/xnu), whose XNU says
+# what they have to record (scripts/test-abi.sh).
+mkdir -p build/abi/xnu
+for src in tests/abi/*.c; do
+  name=$(basename "${src%.c}")
+  xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -g "$src" -o "build/guest/abi-$name"
+  xcrun -sdk macosx clang -arch arm64 -O1 -g "$src" -o "build/abi/xnu/$name"
 done
 ls build/guest

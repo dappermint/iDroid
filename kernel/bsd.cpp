@@ -4,11 +4,14 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -21,8 +24,11 @@
 #include <ctime>
 #include <utility>
 
+#include "bsd_fd.h"
+#include "commpage.h"
 #include "hostlink.h"
 #include "iokit.h"
+#include "commpage.h"
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
@@ -119,7 +125,6 @@ void disk_stat(struct stat* st, bool raw, uint32_t rdev) {
   st->st_mode = (raw ? S_IFCHR : S_IFBLK) | 0640;
   st->st_nlink = 1;
   st->st_gid = 5;  // operator
-  st->st_rdev = rdev;
   st->st_ino = 0x300 + (rdev & 0xff) * 2 + raw;
   st->st_blksize = 4096;
 }
@@ -133,6 +138,72 @@ int at_path(int64_t dirfd, uint64_t p, bool follow, char* host_out) {
   char base[path::kMax];
   if (!fd_guest_path(static_cast<int>(dirfd), base)) return d::EBADF_;
   return path::resolve(gpth, follow, host_out, nullptr, base);
+}
+
+Sys open_camera(int flags, uint8_t stream) {
+  if (strcmp(g_exe_path, "/usr/libexec/cameracaptured") || (flags & O_ACCMODE) != O_RDWR)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/../camera.sock", path::root()) >=
+      static_cast<int>(sizeof(address.sun_path))) return Sys::fail(d::ENAMETOOLONG_);
+  int fd = socket(AF_UNIX, SOCK_STREAM | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  ucred peer{};
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid()) {
+    close(fd);
+    return Sys::fail(d::EACCES_);
+  }
+  const ssize_t sent = send(fd, &stream, sizeof(stream), MSG_NOSIGNAL);
+  if (sent != sizeof(stream)) {
+    const int err = sent < 0 ? errno : EIO;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+    const int err = errno;
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  return host(fd);
+}
+
+// The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
+// play it on. The app listens while it is on the screen, and the driver opens this each time
+// iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
+// cycle of 16-bit samples, 48000 a second in one channel, taken whole or not at all.
+Sys open_haptic(int flags) {
+  if (strcmp(g_exe_path, "/usr/libexec/audiomxd") || (flags & O_ACCMODE) != O_WRONLY)
+    return Sys::fail(d::EACCES_);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  if (snprintf(address.sun_path, sizeof address.sun_path, "%s/../haptic.sock", path::root()) >=
+      static_cast<int>(sizeof address.sun_path))
+    return Sys::fail(d::ENAMETOOLONG_);
+  // Never waits, the connection included: the caller holds up the audio server.
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | ((flags & O_CLOEXEC) ? SOCK_CLOEXEC : 0), 0);
+  if (fd < 0) return host(fd);
+  ucred peer{};
+  socklen_t peer_len = sizeof peer;
+  int err = 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0)
+    err = errno;
+  else if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer.uid != getuid())
+    err = EACCES;
+  if (err) {
+    close(fd);
+    return Sys::fail(d::err(err));
+  }
+  // The app leaves with the connection open, and a write to it then is EPIPE: the driver has
+  // asked for that (signal(SIGPIPE, SIG_IGN)), but the guest's sigaction records nothing yet.
+  signal(SIGPIPE, SIG_IGN);
+  return host(fd);
 }
 
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
@@ -156,7 +227,16 @@ Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
     ILOG(kPath, "open %s (disk image %s) -> %d", host_path, image, fd);
     return fd < 0 && errno == ENOENT ? Sys::fail(d::ENXIO_) : host(fd);
   }
-  if (!strcmp(host_path, hostlink::kAudioDevice)) return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
+  if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
+  if (!strcmp(host_path, "/dev/idroid-haptic")) return open_haptic(lflags);
+  if (!strcmp(host_path, hostlink::kAudioDevice)) {
+    // The speaker is the audio server's alone: the volume link's owner is whoever holds it,
+    // so nothing else may hold it first.
+    if (strcmp(g_exe_path, "/usr/libexec/audiomxd")) return Sys::fail(d::EPERM_);
+    return host(hostlink::audio_open(lflags & O_CLOEXEC));
+  }
+  if (!strcmp(host_path, hostlink::kVolumeDevice)) return host(hostlink::volume_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, hostlink::kAudioInDevice)) return host(hostlink::audio_in_open(lflags & O_CLOEXEC));
   if (!strcmp(host_path, hostlink::kCameraDevice))
     return host(hostlink::camera_open(lflags & O_CLOEXEC, (lflags & O_NONBLOCK) != 0));
@@ -179,6 +259,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out) {
   if (r != 0 && errno == ENOENT && disk_node(host_path, &raw, &rdev, nullptr)) {
     disk_stat(&st, raw, rdev);
     d::stat_from_linux(st, gp<d::stat64_>(out));
+    gp<d::stat64_>(out)->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
     return Sys::ok();
   }
   if (r != 0) return Sys::fail(d::err(errno));
@@ -373,50 +454,13 @@ Sys do_fcntl(const uint64_t* a) {
 }
 
 Sys do_getdirentries64(const uint64_t* a) {
-  int fd = static_cast<int>(a[0]);
-  uint8_t* out = gp<uint8_t>(a[1]);
-  size_t cap = a[2];
-  char buf[8192];
-  size_t used = 0;
-  while (true) {
-    off_t pos = lseek(fd, 0, SEEK_CUR);
-    long n = syscall(SYS_getdents64, fd, buf, sizeof buf < cap ? sizeof buf : cap);
-    if (n < 0) return Sys::fail(d::err(errno));
-    if (n == 0) break;
-    long i = 0;
-    bool full = false;
-    while (i < n) {
-      auto* e = reinterpret_cast<struct dirent64*>(buf + i);
-      size_t namlen = strlen(e->d_name);
-      size_t rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & ~size_t{7};
-      if (used + rec > cap) {
-        lseek(fd, pos, SEEK_SET);  // resume at this entry next time
-        full = true;
-        break;
-      }
-      uint8_t* r = out + used;
-      uint64_t ino = e->d_ino, seek = static_cast<uint64_t>(e->d_off);
-      uint16_t reclen = static_cast<uint16_t>(rec), nl = static_cast<uint16_t>(namlen);
-      memcpy(r, &ino, 8);
-      memcpy(r + 8, &seek, 8);
-      memcpy(r + 16, &reclen, 2);
-      memcpy(r + 18, &nl, 2);
-      r[20] = e->d_type;
-      memcpy(r + 21, e->d_name, namlen + 1);
-      used += rec;
-      pos = e->d_off;
-      i += e->d_reclen;
-    }
-    if (full || used) {
-      if (!full) lseek(fd, pos, SEEK_SET);
-      break;
-    }
-  }
-  if (a[3]) {
-    int64_t p = lseek(fd, 0, SEEK_CUR);
-    memcpy(gp<uint8_t>(a[3]), &p, 8);
-  }
-  return Sys::ok(used);
+  int64_t base = 0;
+  int e = 0;
+  int64_t n = bsd_fd::getdirentries64(static_cast<int>(a[0]), gp<uint8_t>(a[1]), a[2],
+                                     a[3] ? &base : nullptr, &e);
+  if (n < 0) return Sys::fail(e);
+  if (a[3]) memcpy(gp<uint8_t>(a[3]), &base, 8);
+  return Sys::ok(static_cast<uint64_t>(n));
 }
 
 // ulock: the low byte of op is the type (XNU: 1 COMPARE_AND_WAIT, 2 UNFAIR_LOCK,
@@ -433,7 +477,7 @@ Sys ulock_result(uint32_t op, int err, uint64_t value = 0) {
 }
 
 // psynch condition variables (pthread condvars over non-ulock mutexes). The userspace
-// side keeps the L/S/U sequence words; a signaller advances U before calling in. A
+// side keeps the L/S/U sequence words; an ordinary signaller advances U before calling in. A
 // waiter sleeps on U (a shared futex: process-shared condvars live in shared memory)
 // for the value it saw, so a signal that came first is never lost, and returns EINTR:
 // libpthread treats that as a wakeup and settles S itself (one waiter fewer).
@@ -463,6 +507,37 @@ Sys psynch_cvwait(const uint64_t* a) {
 
 Sys psynch_cvwake(uint64_t cv, bool all) {
   syscall(SYS_futex, cv_useq(cv), FUTEX_WAKE, all ? INT32_MAX : 1, nullptr, nullptr, 0);
+  return Sys::ok(0);
+}
+
+Sys psynch_cvsignal(const uint64_t* a) {
+  if (!a[3]) return psynch_cvwake(a[0], false);
+
+  // We deliver directed signals as broadcasts. Unlike pthread_cond_broadcast,
+  // pthread_cond_signal_thread_np does not advance U before entering the kernel.
+  // Publish the signaller's L before waking: a waiter may have released its
+  // mutex and sampled U without having reached FUTEX_WAIT yet.
+  if (!vm::range_in_guest(a[0], 48)) return Sys::fail(d::EFAULT_);
+  uint32_t bits = 0;
+  iovec local{&bits, sizeof bits}, remote{reinterpret_cast<void*>(a[0] + 12), sizeof bits};
+  if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != sizeof bits) return Sys::fail(d::EFAULT_);
+  uint64_t u_addr = a[0] + (((bits >> 29) & 1) ? 24 : 32);
+  if ((u_addr & 3) || !vm::range_in_guest(u_addr, 4)) return Sys::fail(d::EFAULT_);
+  uint32_t* u = reinterpret_cast<uint32_t*>(u_addr);
+
+  uint32_t seen = static_cast<uint32_t>(a[2]);
+  uint32_t limit = static_cast<uint32_t>(a[1]) & ~0xffu;
+  for (int faults = 0; static_cast<int32_t>(limit - seen) > 0;) {
+    int r = idroid_guest_cas32(u, &seen, limit);
+    if (r > 0) break;
+    if (r < 0) {
+      // Retry briefly in case another thread concurrently restored a CoW snapshot page
+      // right before our fault reached memobj::on_write_fault().
+      if (++faults >= 3) return Sys::fail(d::EFAULT_);
+      sched_yield();
+    }
+  }
+  syscall(SYS_futex, u, FUTEX_WAKE, INT32_MAX, nullptr, nullptr, 0);
   return Sys::ok(0);
 }
 
@@ -893,6 +968,34 @@ Sys do_ulock_wake(uint32_t op, uint64_t addr) {
   _exit(status);
 }
 
+// The eventlink traps answer as libsystem_kernel unpacks them: the count in the low 56
+// bits, the kern_return_t in the high 8 (and never an errno).
+Sys eventlink_result(uint64_t kr, uint64_t count) {
+  return Sys::ok(kr << 56 | (count & 0x00FFFFFFFFFFFFFFull));
+}
+
+// (port, wait count, [signal count,] deadline, clock id, option): a deadline in mach
+// absolute time, 0 for none; MELSW_OPTION_NO_WAIT (1) does not wait at all.
+Sys eventlink_wait_trap(const uint64_t* a, bool signal) {
+  const uint64_t deadline = a[signal ? 3 : 2], option = a[signal ? 5 : 4];
+  int64_t timeout_ns = -1;
+  if (option & 1) {
+    timeout_ns = 0;
+  } else if (deadline) {
+    const uint64_t now = commpage::absolute_time();
+    if (deadline <= now) {
+      timeout_ns = 0;
+    } else {
+      const unsigned __int128 ns = static_cast<unsigned __int128>(deadline - now) * commpage::kTimebaseNumer /
+                                   commpage::kTimebaseDenom;
+      timeout_ns = ns > INT64_MAX ? -1 : static_cast<int64_t>(ns);
+    }
+  }
+  uint64_t count = a[1];
+  uint64_t kr = ipc::eventlink_wait(static_cast<uint32_t>(a[0]), &count, signal, timeout_ns);
+  return eventlink_result(kr, count);
+}
+
 }  // namespace
 
 Sys bsd(Ctx& c, int n, const uint64_t* a) {
@@ -928,6 +1031,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
+    case B_pwritev: case B_pwritev_nocancel:
+      return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
     case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
     case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
@@ -1006,6 +1111,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       return host(dup2(from, to));
     }
+    case B_dup3: {
+      int from = static_cast<int>(a[0]), to = static_cast<int>(a[1]), flags = static_cast<int>(a[2]);
+      if (flags & ~(d::O_CLOEXEC_ | d::O_CLOFORK_)) return Sys::fail(d::EINVAL_);
+      if (from == to) return Sys::fail(d::EINVAL_);
+      if (to == kLogFd) return Sys::fail(d::EBADF_);
+      if (to >= 0 && fcntl(from, F_GETFD) >= 0) {
+        kevent::fd_closed(to);
+        net_fd_closed(to);
+      }
+      return host(dup3(from, to, (flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0));
+    }
     case B_fstat64: {
       int fd = static_cast<int>(a[0]);
       struct stat st;
@@ -1025,6 +1141,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (S_ISREG(st.st_mode) && host_path_is_disk(hp, &rdev)) {
         disk_stat(&st, true, rdev);
         d::stat_from_linux(st, gp<d::stat64_>(a[1]));
+        gp<d::stat64_>(a[1])->rdev = static_cast<int32_t>(rdev);  // Darwin's already (iokit)
         return Sys::ok();
       }
       d::apply_guest_mode(st, hp, fd);
@@ -1200,21 +1317,54 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_mincore: {
       // mincore(addr, len, vec): a byte per (16 KiB) page: MINCORE_INCORE (1) when the page
-      // is in memory (any of the host's pages in it: touching one faults the guest's page). As XNU: any range inside the user address space succeeds, and pages
-      // nothing is mapped at report 0; only a range outside it is EINVAL. (libsqlite3
-      // checks callers' function pointers this way before it calls them.)
-      uint64_t lo = vm::round_down(a[0]), hi = vm::round_up(a[0] + a[1]);
-      if (hi < lo || !vm::range_in_guest(lo, hi - lo)) return Sys::fail(d::EINVAL_);
+      // is in memory (any of the host's pages in it: touching one faults the guest's page).
+      // As XNU (tests/abi/mincore.c): no address is refused, not even one no process can
+      // have; a page nothing is mapped at reads as MINCORE_ANONYMOUS (0x80) alone.
+      // (libsqlite3 checks callers' function pointers this way before it calls them.)
+      // A range whose end wraps, by its length or by the end's rounding to a page, is
+      // EINVAL; a vector that cannot be written is EFAULT, wherever the range is.
+      if (!a[1]) return Sys::ok();
+      uint64_t end = a[0] + a[1];
+      uint64_t lo = vm::round_down(a[0]), hi = vm::round_up(end);
+      if (end < a[0] || hi < end) return Sys::fail(d::EINVAL_);
       uint64_t pages = (hi - lo) / vm::kPage;
-      if (!vm::range_in_guest(a[2], pages)) return Sys::fail(d::EFAULT_);
+      // The bytes go out as XNU's copyout would write them: memory of the guest's that is
+      // not there, or not writable, is the caller's EFAULT and no fault of ikernel's (a
+      // copy-on-write snapshot is write-protected until written: memobj::prepare_write).
+      auto copy_out = [](uint64_t dst, const uint8_t* src, size_t n) {
+        if (!vm::range_in_guest(dst, n)) return false;
+        iovec local{const_cast<uint8_t*>(src), n}, remote{reinterpret_cast<void*>(dst), n};
+        auto write = [&] { return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n); };
+        return write() || (memobj::prepare_write(dst, n) && write());
+      };
+      uint8_t out[256];
+      size_t filled = 0;
+      uint64_t written = 0;
       long host_page = sysconf(_SC_PAGESIZE);
       uint64_t per = vm::kPage / static_cast<uint64_t>(host_page);  // host pages in a guest page
       for (uint64_t i = 0; i < pages; ++i) {
         unsigned char hv[16] = {};
-        bool in = false;
-        if (per <= sizeof hv && ::mincore(reinterpret_cast<void*>(lo + i * vm::kPage), vm::kPage, hv) == 0)
-          for (uint64_t k = 0; k < per; ++k) in |= hv[k] & 1;
-        *gp<uint8_t>(a[2] + i) = in ? 1 : 0;
+        bool in = false, mapped = false;
+        // The allocator says whether the guest has anything there (the host has the whole of
+        // the guest's address space reserved, so it knows no hole).
+        // Each page by itself: a range may begin inside the guest's space and end past it.
+        uint64_t page = lo + i * vm::kPage;
+        if (per <= sizeof hv && vm::range_in_guest(page, vm::kPage) && !vm::is_free(page, vm::kPage)) {
+          // The host refuses a range with a hole in it: one of its pages at a time.
+          for (uint64_t k = 0; k < per; ++k) {
+            void* at = reinterpret_cast<void*>(page + k * static_cast<uint64_t>(host_page));
+            if (::mincore(at, static_cast<size_t>(host_page), hv + k) == 0) {
+              mapped = true;
+              in |= hv[k] & 1;
+            }
+          }
+        }
+        out[filled++] = mapped ? (in ? 1 : 0) : 0x80;
+        if (filled == sizeof out || i + 1 == pages) {
+          if (!copy_out(a[2] + written, out, filled)) return Sys::fail(d::EFAULT_);
+          written += filled;
+          filled = 0;
+        }
       }
       return Sys::ok();
     }
@@ -1274,11 +1424,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(gp<uint8_t>(a[0]), v, 16);
       }
       if (a[2]) {
-        uint64_t t;
-        asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
-        uint64_t off;
-        memcpy(&off, gp<uint8_t>(vm::kCommpage + 0x88), 8);
-        t += off;
+        uint64_t t = commpage::absolute_time();
         memcpy(gp<uint8_t>(a[2]), &t, 8);
       }
       return Sys::ok(0, 0);
@@ -1490,7 +1636,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_psynch_mutexwait: return psynch_mutexwait(a[0]);
     case B_psynch_mutexdrop: return psynch_mutexdrop(a[0]);
     case B_psynch_cvwait: return psynch_cvwait(a);
-    case B_psynch_cvsignal: return psynch_cvwake(a[0], a[3] != 0);  // to a given thread: wake all
+    case B_psynch_cvsignal: return psynch_cvsignal(a);
     case B_psynch_cvbroad: return psynch_cvwake(a[0], true);
     case B_psynch_cvclrprepost: return Sys::ok(0);
     case B_psynch_rw_rdlock: return psynch_rw_lock(0, a);
@@ -1499,6 +1645,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_ulock_wait: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3] * 1000);
     case B_ulock_wait2: return do_ulock_wait(static_cast<uint32_t>(a[0]), a[1], a[2], a[3]);
     case B_ulock_wake: return do_ulock_wake(static_cast<uint32_t>(a[0]), a[1]);
+    case B_mach_eventlink_signal: return eventlink_result(ipc::eventlink_signal(static_cast<uint32_t>(a[0])), 0);
+    case B_mach_eventlink_wait_until: return eventlink_wait_trap(a, false);
+    case B_mach_eventlink_signal_wait_until: return eventlink_wait_trap(a, true);
     case B_kdebug_trace64: case B_kdebug_trace: case B_kdebug_trace_string: return Sys::ok();
     case B_kdebug_typefilter: return Sys::fail(d::EINVAL_);
     case B_terminate_with_payload: case B_abort_with_payload: {
